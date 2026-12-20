@@ -19,7 +19,7 @@
 //! - any write operations, hard links, and symbolic links on the FS should be denied
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
@@ -27,7 +27,7 @@ use std::{
         mpsc::{Receiver, Sender},
         Arc,
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use fuser::{ReplyDirectory, FUSE_ROOT_ID};
@@ -35,6 +35,8 @@ use hbb_common::log;
 use parking_lot::{Condvar, Mutex};
 
 use crate::{
+    is_conn_fast_path,
+    pipe_ctrl::AdaptivePipeCtrl,
     platform::unix::{
         filetype::{FileDescription, FileType, Inode, MAX_NAME_LEN, PERM_RWX},
         BLOCK_SIZE,
@@ -166,6 +168,76 @@ impl fuser::Filesystem for FuseClient {
 /// fuse server
 /// provides a read-only file system
 #[derive(Debug)]
+#[derive(Debug)]
+struct FusePipeSlot {
+    stream_id: i32,
+    offset: u64,
+    requested: u32,
+    sent_at: Instant,
+    data: Option<Vec<u8>>,
+    failed: bool,
+}
+
+#[derive(Debug)]
+struct FusePipeCache {
+    active: bool,
+    conn_id: i32,
+    clip_data_id: i32,
+    file_index: usize,
+    file_size: u64,
+    next_req_offset: u64,
+    consume_pos: u64,
+    in_flight: usize,
+    in_flight_bytes: u64,
+    next_stream_id: i32,
+    slots: VecDeque<FusePipeSlot>,
+    ctrl: AdaptivePipeCtrl,
+}
+
+impl Default for FusePipeCache {
+    fn default() -> Self {
+        Self {
+            active: false,
+            conn_id: 0,
+            clip_data_id: 0,
+            file_index: 0,
+            file_size: 0,
+            next_req_offset: 0,
+            consume_pos: 0,
+            in_flight: 0,
+            in_flight_bytes: 0,
+            next_stream_id: 1,
+            slots: VecDeque::new(),
+            ctrl: AdaptivePipeCtrl::new(),
+        }
+    }
+}
+
+impl FusePipeCache {
+    fn reset(&mut self) {
+        self.active = false;
+        self.next_req_offset = 0;
+        self.consume_pos = 0;
+        self.in_flight = 0;
+        self.in_flight_bytes = 0;
+        self.slots.clear();
+        self.ctrl.reset();
+    }
+
+    fn alloc_stream_id(&mut self) -> i32 {
+        let mut id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1);
+        if self.next_stream_id == 0 {
+            self.next_stream_id = 1;
+        }
+        if id == 0 {
+            id = 1;
+        }
+        id
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct FuseServer {
     generation: AtomicU64,
     files: Vec<FuseNode>,
@@ -175,6 +247,8 @@ pub(crate) struct FuseServer {
     timeout: Duration,
     // file read reply channel
     rx: Receiver<ClipboardFile>,
+    // adaptive pipelined read-ahead state for fast-path peers
+    pipe_cache: FusePipeCache,
 }
 
 impl FuseServer {
@@ -188,6 +262,7 @@ impl FuseServer {
                 file_handle_counter: AtomicU64::new(0),
                 timeout,
                 rx,
+                pipe_cache: FusePipeCache::default(),
             },
             tx,
         )
@@ -444,12 +519,31 @@ impl fuser::Filesystem for FuseServer {
             return;
         }
 
-        let bytes = match self.read_node(entry, offset, size) {
-            Ok(b) => b,
-            Err(e) => {
-                log::error!("failed to read entry: {:?}", e);
-                reply.error(libc::EIO);
-                return;
+        let use_fast = is_conn_fast_path(entry.conn_id) && entry.attributes.size > 0;
+        let bytes = if use_fast {
+            let (conn_id, clip_data_id, index, file_size) = (
+                entry.conn_id,
+                entry.clip_data_id,
+                entry.index,
+                entry.attributes.size,
+            );
+            match self.read_node_pipelined(conn_id, clip_data_id, index, file_size, offset, size) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::error!("failed to read entry (pipelined): {:?}", e);
+                    self.pipe_cache.reset();
+                    reply.error(libc::EIO);
+                    return;
+                }
+            }
+        } else {
+            match self.read_node(entry, offset, size) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::error!("failed to read entry: {:?}", e);
+                    reply.error(libc::EIO);
+                    return;
+                }
             }
         };
 
@@ -477,6 +571,13 @@ impl fuser::Filesystem for FuseServer {
             reply.error(libc::EBADF);
             log::error!("fuse: release: entry has no such handler");
             return;
+        }
+        if self.pipe_cache.active
+            && self.pipe_cache.conn_id == entry.conn_id
+            && self.pipe_cache.clip_data_id == entry.clip_data_id
+            && self.pipe_cache.file_index == entry.index
+        {
+            self.pipe_cache.reset();
         }
         reply.ok();
     }
@@ -525,6 +626,184 @@ impl FuseServer {
     /// allocate a new file descriptor
     fn alloc_fd(&self) -> u64 {
         self.file_handle_counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn fill_pipeline(&mut self) -> Result<(), std::io::Error> {
+        while self.pipe_cache.active
+            && self.pipe_cache.ctrl.can_issue(
+                self.pipe_cache.in_flight,
+                self.pipe_cache.in_flight_bytes,
+                self.pipe_cache.slots.len(),
+            )
+            && self.pipe_cache.next_req_offset < self.pipe_cache.file_size
+        {
+            let remaining = self.pipe_cache.file_size - self.pipe_cache.next_req_offset;
+            let chunk = remaining.min(self.pipe_cache.ctrl.chunk_size() as u64) as u32;
+            let stream_id = self.pipe_cache.alloc_stream_id();
+            let offset = self.pipe_cache.next_req_offset;
+            let (n_position_high, n_position_low) =
+                ((offset >> 32) as i32, (offset & (u32::MAX as u64)) as i32);
+            let request = ClipboardFile::FileContentsRequest {
+                stream_id,
+                list_index: self.pipe_cache.file_index as i32,
+                dw_flags: 2,
+                n_position_low,
+                n_position_high,
+                cb_requested: chunk as i32,
+                have_clip_data_id: true,
+                clip_data_id: self.pipe_cache.clip_data_id,
+            };
+            send_data(self.pipe_cache.conn_id, request).map_err(|e| {
+                log::error!("failed to send pipelined file contents request: {:?}", e);
+                std::io::Error::new(std::io::ErrorKind::Other, e)
+            })?;
+            self.pipe_cache.slots.push_back(FusePipeSlot {
+                stream_id,
+                offset,
+                requested: chunk,
+                sent_at: Instant::now(),
+                data: None,
+                failed: false,
+            });
+            self.pipe_cache.in_flight += 1;
+            self.pipe_cache.in_flight_bytes += chunk as u64;
+            self.pipe_cache.next_req_offset += chunk as u64;
+        }
+        Ok(())
+    }
+
+    fn read_node_pipelined(
+        &mut self,
+        conn_id: i32,
+        clip_data_id: i32,
+        file_index: usize,
+        file_size: u64,
+        offset: i64,
+        size: u32,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        if offset < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative offset",
+            ));
+        }
+        let offset = offset as u64;
+        if offset >= file_size || size == 0 {
+            return Ok(Vec::new());
+        }
+
+        if !self.pipe_cache.active
+            || self.pipe_cache.conn_id != conn_id
+            || self.pipe_cache.clip_data_id != clip_data_id
+            || self.pipe_cache.file_index != file_index
+            || self.pipe_cache.file_size != file_size
+            || self.pipe_cache.consume_pos != offset
+        {
+            self.pipe_cache.reset();
+            self.pipe_cache.active = true;
+            self.pipe_cache.conn_id = conn_id;
+            self.pipe_cache.clip_data_id = clip_data_id;
+            self.pipe_cache.file_index = file_index;
+            self.pipe_cache.file_size = file_size;
+            self.pipe_cache.next_req_offset = offset;
+            self.pipe_cache.consume_pos = offset;
+        }
+
+        self.fill_pipeline()?;
+
+        let mut out = Vec::with_capacity(size.min((file_size - offset) as u32) as usize);
+        while out.len() < size as usize && self.pipe_cache.consume_pos < file_size {
+            if self.pipe_cache.slots.is_empty() {
+                if self.pipe_cache.next_req_offset >= file_size {
+                    break;
+                }
+                self.fill_pipeline()?;
+                if self.pipe_cache.slots.is_empty() {
+                    break;
+                }
+            }
+
+            while self
+                .pipe_cache
+                .slots
+                .front()
+                .map(|s| s.data.is_none() && !s.failed)
+                .unwrap_or(false)
+            {
+                let reply = self.rx.recv_timeout(self.timeout).map_err(|e| {
+                    log::error!("failed to receive pipelined file contents: {:?}", e);
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, e)
+                })?;
+
+                match reply {
+                    ClipboardFile::FileContentsResponse {
+                        msg_flags,
+                        stream_id,
+                        requested_data,
+                    } => {
+                        if let Some(slot) = self
+                            .pipe_cache
+                            .slots
+                            .iter_mut()
+                            .find(|s| s.data.is_none() && !s.failed && s.stream_id == stream_id)
+                        {
+                            let rtt_us = slot.sent_at.elapsed().as_micros() as u64;
+                            if self.pipe_cache.in_flight > 0 {
+                                self.pipe_cache.in_flight -= 1;
+                            }
+                            self.pipe_cache.in_flight_bytes = self
+                                .pipe_cache
+                                .in_flight_bytes
+                                .saturating_sub(slot.requested as u64);
+                            if (msg_flags & 1) != 0 && requested_data.len() <= slot.requested as usize {
+                                slot.data = Some(requested_data);
+                                self.pipe_cache.ctrl.on_response(rtt_us);
+                                self.fill_pipeline()?;
+                            } else {
+                                slot.failed = true;
+                            }
+                        } else {
+                            log::debug!("pipelined stream id mismatch, ignore: {}", stream_id);
+                        }
+                    }
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "invalid reply",
+                        ));
+                    }
+                }
+            }
+
+            let Some(head) = self.pipe_cache.slots.front() else {
+                break;
+            };
+            if head.failed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "failure request",
+                ));
+            }
+            let data = head.data.as_deref().unwrap_or(&[]);
+            let consumed_in_slot = self.pipe_cache.consume_pos.saturating_sub(head.offset) as usize;
+            let avail = data.len().saturating_sub(consumed_in_slot);
+            let need = (size as usize).saturating_sub(out.len());
+            let copy_len = avail.min(need);
+            if copy_len > 0 {
+                out.extend_from_slice(&data[consumed_in_slot..consumed_in_slot + copy_len]);
+                self.pipe_cache.consume_pos += copy_len as u64;
+            }
+            if consumed_in_slot + copy_len >= data.len() {
+                let short_read = data.len() < head.requested as usize;
+                self.pipe_cache.slots.pop_front();
+                self.fill_pipeline()?;
+                if short_read {
+                    break;
+                }
+            }
+        }
+
+        Ok(out)
     }
 
     fn read_node(

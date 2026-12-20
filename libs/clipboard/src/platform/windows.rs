@@ -526,6 +526,15 @@ extern "C" {
     fn wf_cliprdr_file_descriptor_name_valid(name: *const WCHAR) -> BOOL;
 }
 
+#[no_mangle]
+pub extern "C" fn wf_cliprdr_is_fast_path_conn(conn_id: UINT32) -> BOOL {
+    if crate::is_conn_fast_path(conn_id as i32) {
+        TRUE
+    } else {
+        FALSE
+    }
+}
+
 unsafe impl Send for CliprdrClientContext {}
 
 unsafe impl Sync for CliprdrClientContext {}
@@ -1400,5 +1409,19 @@ mod tests {
             unsafe { wf_cliprdr_file_descriptor_name_valid(wide_name.as_ptr()) },
             FALSE
         );
+    }
+
+    #[test]
+    fn tracks_fast_path_conn_flag() {
+        let conn_id = 99_421;
+        assert!(!crate::is_conn_fast_path(conn_id));
+        assert_eq!(wf_cliprdr_is_fast_path_conn(conn_id as UINT32), FALSE);
+        crate::set_conn_fast_path(conn_id, true);
+        assert!(crate::is_conn_fast_path(conn_id));
+        assert_eq!(wf_cliprdr_is_fast_path_conn(conn_id as UINT32), TRUE);
+        crate::set_conn_fast_path(conn_id, false);
+        assert!(!crate::is_conn_fast_path(conn_id));
+        assert_eq!(wf_cliprdr_is_fast_path_conn(conn_id as UINT32), FALSE);
+        crate::remove_channel_by_conn_id(conn_id);
     }
 }

@@ -188,6 +188,27 @@ pub fn is_support_file_copy_paste_num(ver: i64) -> bool {
     ver >= hbb_common::get_version_number("1.3.8")
 }
 
+/// Minimum peer version required for the fast clipboard file transfer path
+/// (pipelined read-ahead with adaptive window over binary IPC).
+pub const MIN_VER_CLIPRDR_FAST_PATH: &str = "1.5.5";
+
+#[macro_export]
+macro_rules! is_support_cliprdr_fast_path {
+    ($ver_num:expr) => {
+        ($ver_num) >= hbb_common::get_version_number($crate::common::MIN_VER_CLIPRDR_FAST_PATH)
+    };
+}
+
+#[inline]
+pub fn is_support_cliprdr_fast_path(ver: &str) -> bool {
+    is_support_cliprdr_fast_path!(hbb_common::get_version_number(ver))
+}
+
+#[inline]
+pub fn is_support_cliprdr_fast_path_num(ver: i64) -> bool {
+    is_support_cliprdr_fast_path!(ver)
+}
+
 pub fn is_support_remote_print(ver: &str) -> bool {
     hbb_common::get_version_number(ver) >= hbb_common::get_version_number("1.3.9")
 }
@@ -3654,5 +3675,19 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn test_cliprdr_fast_path_version_macro() {
+        assert!(!is_support_cliprdr_fast_path("1.3.8"));
+        assert!(!is_support_cliprdr_fast_path("1.5.4"));
+        assert!(is_support_cliprdr_fast_path("1.5.5"));
+        assert!(is_support_cliprdr_fast_path("1.6.0"));
+        assert!(!is_support_cliprdr_fast_path!(
+            hbb_common::get_version_number("1.5.4")
+        ));
+        assert!(is_support_cliprdr_fast_path!(
+            hbb_common::get_version_number("1.5.5")
+        ));
     }
 }

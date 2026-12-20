@@ -637,7 +637,32 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.cm.ui_handler.file_transfer_log(&action, &log);
                                 }
                                 #[cfg(target_os = "windows")]
-                                Data::ClipboardFile(_clip) => {
+                                Data::ClipboardFile(mut _clip) => {
+                                    match &mut _clip {
+                                        clipboard::ClipboardFile::FileContentsResponse {
+                                            requested_data,
+                                            ..
+                                        } => {
+                                            if let Ok(bytes) = self.stream.next_raw().await {
+                                                *requested_data = bytes.to_vec();
+                                            } else {
+                                                log::error!("error receiving ClipboardFile::FileContentsResponse data");
+                                                break;
+                                            }
+                                        }
+                                        clipboard::ClipboardFile::FormatDataResponse {
+                                            format_data,
+                                            ..
+                                        } => {
+                                            if let Ok(bytes) = self.stream.next_raw().await {
+                                                *format_data = bytes.to_vec();
+                                            } else {
+                                                log::error!("error receiving ClipboardFile::FormatDataResponse data");
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                     let is_stopping_allowed = _clip.is_beginning_message();
                                     let is_clipboard_enabled = ContextSend::is_enabled();
                                     let file_transfer_enabled = self.file_transfer_enabled;
@@ -664,6 +689,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     {
                                         self.file_transfer_enabled_peer = _enabled;
                                     }
+                                }
+                                #[cfg(target_os = "windows")]
+                                Data::ClipboardFileFastPath(enabled) => {
+                                    clipboard::set_conn_fast_path(self.conn_id, enabled);
                                 }
                                 Data::Theme(dark) => {
                                     self.cm.change_theme(dark);
@@ -756,6 +785,56 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             break;
                         }
                         continue;
+                    }
+                    #[cfg(target_os = "windows")]
+                    match data {
+                        Data::ClipboardFile(clipboard::ClipboardFile::FileContentsResponse {
+                            msg_flags,
+                            stream_id,
+                            requested_data,
+                        }) => {
+                            if let Err(e) = self
+                                .stream
+                                .send_with_raw(
+                                    &Data::ClipboardFile(
+                                        clipboard::ClipboardFile::FileContentsResponse {
+                                            msg_flags,
+                                            stream_id,
+                                            requested_data: Vec::new(),
+                                        },
+                                    ),
+                                    bytes::Bytes::from(requested_data),
+                                )
+                                .await
+                            {
+                                log::error!("error sending ClipboardFile::FileContentsResponse: {}", e);
+                                break;
+                            }
+                            continue;
+                        }
+                        Data::ClipboardFile(clipboard::ClipboardFile::FormatDataResponse {
+                            msg_flags,
+                            format_data,
+                        }) => {
+                            if let Err(e) = self
+                                .stream
+                                .send_with_raw(
+                                    &Data::ClipboardFile(
+                                        clipboard::ClipboardFile::FormatDataResponse {
+                                            msg_flags,
+                                            format_data: Vec::new(),
+                                        },
+                                    ),
+                                    bytes::Bytes::from(format_data),
+                                )
+                                .await
+                            {
+                                log::error!("error sending ClipboardFile::FormatDataResponse: {}", e);
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
                     if let Err(e) = self.stream.send(&data).await {
                         log::error!("error encountered in IPC task, quitting: {}", e);

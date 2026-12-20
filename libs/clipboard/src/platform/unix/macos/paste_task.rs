@@ -1,4 +1,6 @@
 use crate::{
+    is_conn_fast_path,
+    pipe_ctrl::AdaptivePipeCtrl,
     platform::unix::{FileDescription, FileType, BLOCK_SIZE},
     send_data, ClipboardFile, CliprdrError, ProgressPercent,
 };
@@ -8,6 +10,7 @@ use objc2::rc::Id;
 use objc2_foundation::NSProgress;
 use std::{
     cmp::min,
+    collections::VecDeque,
     fs::{File, FileTimes, OpenOptions},
     io::{BufWriter, Write},
     os::macos::fs::FileTimesExt,
@@ -43,6 +46,16 @@ pub struct FileContentsResponse {
 }
 
 #[derive(Debug)]
+struct MacPipeSlot {
+    stream_id: i32,
+    conn_id: i32,
+    requested: u32,
+    sent_at: Instant,
+    data: Option<Vec<u8>>,
+    failed: bool,
+}
+
+#[derive(Debug)]
 struct PasteTaskProgress {
     // Use list index to identify the file
     // `list_index` is also used as the stream id
@@ -59,6 +72,14 @@ struct PasteTaskProgress {
     finder_progress: Option<Id<NSProgress>>,
     error: Option<CliprdrError>,
     is_canceled: bool,
+    // Adaptive pipelined read-ahead state (fast-path peers only)
+    pipe_active: bool,
+    pipe_ctrl: AdaptivePipeCtrl,
+    pipe_next_offset: u64,
+    pipe_in_flight: usize,
+    pipe_in_flight_bytes: u64,
+    pipe_next_stream_id: i32,
+    pipe_slots: VecDeque<MacPipeSlot>,
 }
 
 struct PasteTaskHandle {
@@ -123,6 +144,13 @@ impl PasteTask {
                 finder_progress: None,
                 error: None,
                 is_canceled: false,
+                pipe_active: false,
+                pipe_ctrl: AdaptivePipeCtrl::new(),
+                pipe_next_offset: 0,
+                pipe_in_flight: 0,
+                pipe_in_flight_bytes: 0,
+                pipe_next_stream_id: 1,
+                pipe_slots: VecDeque::new(),
             },
             target_dir,
             files,
@@ -177,7 +205,13 @@ impl PasteTask {
                             continue;
                         }
 
-                        if file_contents.stream_id != task_handle.progress.list_index {
+                        if task_handle.progress.pipe_active {
+                            if let Err(e) = task_handle.handle_pipelined_response(file_contents) {
+                                log::error!("Failed to handle pipelined file contents response: {}", &e);
+                                task_handle.reset_pipe();
+                                task_handle.on_error(e);
+                            }
+                        } else if file_contents.stream_id != task_handle.progress.list_index {
                             // ignore invalid stream id
                             continue;
                         } else if file_contents.msg_flags != 0x01 {
@@ -302,6 +336,7 @@ impl PasteTaskHandle {
                                 Self::set_file_metadata(&f, file_desc);
                             }
                         } else {
+                            self.reset_pipe();
                             self.progress.list_index = i;
                             self.progress.offset = 0;
                             self.open_new_writer()?;
@@ -618,6 +653,151 @@ impl PasteTaskHandle {
             .ok();
     }
 
+    fn reset_pipe(&mut self) {
+        self.progress.pipe_active = false;
+        self.progress.pipe_next_offset = 0;
+        self.progress.pipe_in_flight = 0;
+        self.progress.pipe_in_flight_bytes = 0;
+        self.progress.pipe_slots.clear();
+        self.progress.pipe_ctrl.reset();
+    }
+
+    fn alloc_pipe_stream_id(&mut self) -> i32 {
+        let mut id = self.progress.pipe_next_stream_id;
+        self.progress.pipe_next_stream_id = self.progress.pipe_next_stream_id.wrapping_add(1);
+        if self.progress.pipe_next_stream_id == 0 {
+            self.progress.pipe_next_stream_id = 1;
+        }
+        if id == 0 {
+            id = 1;
+        }
+        id
+    }
+
+    fn fill_pipe_requests(&mut self) -> Result<(), CliprdrError> {
+        let list_index = self.progress.list_index;
+        let Some(file) = self.files.get(list_index as usize) else {
+            return Err(CliprdrError::InvalidRequest {
+                description: format!("Invalid file index: {}", list_index),
+            });
+        };
+        let file_size = file.size;
+        let conn_id = file.conn_id;
+        let clip_data_id = file.clip_data_id;
+
+        if !self.progress.pipe_active {
+            self.progress.pipe_active = true;
+            self.progress.pipe_next_offset = self.progress.offset;
+            self.progress.pipe_in_flight = 0;
+            self.progress.pipe_in_flight_bytes = 0;
+            self.progress.pipe_slots.clear();
+            self.progress.pipe_ctrl.reset();
+        }
+
+        while self.progress.pipe_ctrl.can_issue(
+            self.progress.pipe_in_flight,
+            self.progress.pipe_in_flight_bytes,
+            self.progress.pipe_slots.len(),
+        ) && self.progress.pipe_next_offset < file_size
+        {
+            let remaining = file_size - self.progress.pipe_next_offset;
+            let cb_requested = min(self.progress.pipe_ctrl.chunk_size() as u64, remaining) as u32;
+            let stream_id = self.alloc_pipe_stream_id();
+            let offset = self.progress.pipe_next_offset;
+            let (n_position_high, n_position_low) = (
+                (offset >> 32) as i32,
+                (offset & (u32::MAX as u64)) as i32,
+            );
+            let request = ClipboardFile::FileContentsRequest {
+                stream_id,
+                list_index,
+                dw_flags: 2,
+                n_position_low,
+                n_position_high,
+                cb_requested: cb_requested as _,
+                have_clip_data_id: true,
+                clip_data_id,
+            };
+            allow_err!(send_data(conn_id, request));
+            self.progress.pipe_slots.push_back(MacPipeSlot {
+                stream_id,
+                conn_id,
+                requested: cb_requested,
+                sent_at: Instant::now(),
+                data: None,
+                failed: false,
+            });
+            self.progress.pipe_in_flight += 1;
+            self.progress.pipe_in_flight_bytes += cb_requested as u64;
+            self.progress.pipe_next_offset += cb_requested as u64;
+            self.progress.last_sent_time = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn handle_pipelined_response(
+        &mut self,
+        file_contents: FileContentsResponse,
+    ) -> Result<(), CliprdrError> {
+        let Some(slot) = self.progress.pipe_slots.iter_mut().find(|s| {
+            s.data.is_none()
+                && !s.failed
+                && s.conn_id == file_contents.conn_id
+                && s.stream_id == file_contents.stream_id
+        }) else {
+            return Ok(());
+        };
+        let rtt_us = slot.sent_at.elapsed().as_micros() as u64;
+        if self.progress.pipe_in_flight > 0 {
+            self.progress.pipe_in_flight -= 1;
+        }
+        self.progress.pipe_in_flight_bytes = self
+            .progress
+            .pipe_in_flight_bytes
+            .saturating_sub(slot.requested as u64);
+
+        if file_contents.msg_flags != 0x01
+            || file_contents.requested_data.len() > slot.requested as usize
+        {
+            slot.failed = true;
+        } else {
+            slot.data = Some(file_contents.requested_data);
+            self.progress.pipe_ctrl.on_response(rtt_us);
+        }
+
+        // Drain completed head slots in order.
+        let cur_list_index = self.progress.list_index;
+        while self
+            .progress
+            .pipe_slots
+            .front()
+            .map(|s| s.data.is_some() || s.failed)
+            .unwrap_or(false)
+        {
+            let head = self.progress.pipe_slots.pop_front().unwrap();
+            if head.failed {
+                return Err(CliprdrError::InvalidRequest {
+                    description: format!(
+                        "Failed to read pipelined file contents, stream id: {}",
+                        head.stream_id
+                    ),
+                });
+            }
+            let data = head.data.unwrap_or_default();
+            self.handle_file_contents_response(FileContentsResponse {
+                conn_id: head.conn_id,
+                msg_flags: 0x01,
+                stream_id: head.stream_id,
+                requested_data: data,
+            })?;
+            // File finished and advanced to next file (pipe was reset).
+            if self.progress.list_index != cur_list_index || self.is_finished() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn send_file_contents_request(&mut self) -> Result<(), CliprdrError> {
         if self.is_finished() {
             return Ok(());
@@ -631,6 +811,9 @@ impl PasteTaskHandle {
                 description: format!("Invalid file index: {}", list_index),
             });
         };
+        if is_conn_fast_path(file.conn_id) {
+            return self.fill_pipe_requests();
+        }
         let cb_requested = min(BLOCK_SIZE as u64, file.size - self.progress.offset);
         let conn_id = file.conn_id;
         let clip_data_id = file.clip_data_id;
@@ -746,6 +929,13 @@ mod tests {
                 finder_progress: None,
                 error: None,
                 is_canceled: false,
+                pipe_active: false,
+                pipe_ctrl: AdaptivePipeCtrl::new(),
+                pipe_next_offset: 0,
+                pipe_in_flight: 0,
+                pipe_in_flight_bytes: 0,
+                pipe_next_stream_id: 1,
+                pipe_slots: VecDeque::new(),
             },
             target_dir,
             files,

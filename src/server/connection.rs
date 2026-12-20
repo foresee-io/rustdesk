@@ -499,6 +499,7 @@ pub struct Connection<'a> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
+    clip_bulk_queue: std::collections::VecDeque<Message>,
 }
 
 impl ConnInner {
@@ -674,6 +675,7 @@ impl Connection<'_> {
             disable_keyboard: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
+            clip_bulk_queue: std::collections::VecDeque::new(),
             tx_input,
             video_ack_required: false,
             server_audit_conn: "".to_owned(),
@@ -1015,7 +1017,11 @@ impl Connection<'_> {
                                         clip,
                                         hbb_common::get_version_number(&conn.lr.version),
                                     );
-                                    allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+                                    if matches!(&clip, clipboard::ClipboardFile::FileContentsResponse { .. }) {
+                                        conn.clip_bulk_queue.push_back(clip_2_msg(clip));
+                                    } else {
+                                        allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+                                    }
                                 }
                             }
                         }
@@ -1325,6 +1331,21 @@ impl Connection<'_> {
                         //
                     }
                 },
+                _ = tokio::task::yield_now(), if !conn.clip_bulk_queue.is_empty() => {
+                    if let Ok((instant, value)) = rx_video.try_recv() {
+                        if !conn.video_ack_required {
+                            if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            }
+                        }
+                        if let Err(err) = conn.stream.send(&value as &Message).await {
+                            conn.on_close(&err.to_string(), true).await;
+                            break;
+                        }
+                    } else if let Some(msg) = conn.clip_bulk_queue.pop_front() {
+                        allow_err!(conn.stream.send(&msg).await);
+                    }
+                }
             }
         }
 
@@ -2552,6 +2573,15 @@ impl Connection<'_> {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
         });
+        #[cfg(target_os = "windows")]
+        self.send_to_cm(ipc::Data::ClipboardFileFastPath(
+            crate::common::is_support_cliprdr_fast_path(&self.lr.version),
+        ));
+        #[cfg(feature = "unix-file-copy-paste")]
+        clipboard::set_conn_fast_path(
+            self.inner.id(),
+            crate::common::is_support_cliprdr_fast_path(&self.lr.version),
+        );
     }
 
     #[inline]
@@ -3696,7 +3726,17 @@ impl Connection<'_> {
                                         continue;
                                     }
                                 }
-                                self.send(msg).await;
+                                if matches!(
+                                    msg.union,
+                                    Some(message::Union::Cliprdr(Cliprdr {
+                                        union: Some(cliprdr::Union::FileContentsResponse(_)),
+                                        ..
+                                    }))
+                                ) {
+                                    self.clip_bulk_queue.push_back(msg);
+                                } else {
+                                    self.send(msg).await;
+                                }
                             }
                         }
                     }
@@ -5221,9 +5261,14 @@ impl Connection<'_> {
             if q != BoolOption::NotSet {
                 self.enable_file_transfer = q == BoolOption::Yes;
                 #[cfg(target_os = "windows")]
-                self.send_to_cm(ipc::Data::ClipboardFileEnabled(
-                    self.file_transfer_enabled(),
-                ));
+                {
+                    self.send_to_cm(ipc::Data::ClipboardFileEnabled(
+                        self.file_transfer_enabled(),
+                    ));
+                    self.send_to_cm(ipc::Data::ClipboardFileFastPath(
+                        crate::common::is_support_cliprdr_fast_path(&self.lr.version),
+                    ));
+                }
                 #[cfg(feature = "unix-file-copy-paste")]
                 if !self.enable_file_transfer {
                     self.try_empty_file_clipboard();
@@ -6780,6 +6825,34 @@ async fn start_ipc(
                                     conn_id,
                                 })?;
                             }
+                            #[cfg(target_os = "windows")]
+                            ipc::Data::ClipboardFile(clipboard::ClipboardFile::FileContentsResponse {
+                                msg_flags,
+                                stream_id,
+                                requested_data: _,
+                            }) => {
+                                let raw_data = stream.next_raw().await?;
+                                tx_from_cm.send(ipc::Data::ClipboardFile(
+                                    clipboard::ClipboardFile::FileContentsResponse {
+                                        msg_flags,
+                                        stream_id,
+                                        requested_data: raw_data.to_vec(),
+                                    },
+                                ))?;
+                            }
+                            #[cfg(target_os = "windows")]
+                            ipc::Data::ClipboardFile(clipboard::ClipboardFile::FormatDataResponse {
+                                msg_flags,
+                                format_data: _,
+                            }) => {
+                                let raw_data = stream.next_raw().await?;
+                                tx_from_cm.send(ipc::Data::ClipboardFile(
+                                    clipboard::ClipboardFile::FormatDataResponse {
+                                        msg_flags,
+                                        format_data: raw_data.to_vec(),
+                                    },
+                                ))?;
+                            }
                             _ => {
                                 tx_from_cm.send(data)?;
                             }
@@ -6798,6 +6871,47 @@ async fn start_ipc(
                                 stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
                                 stream.send_raw(data).await?;
                         } else {
+                            #[cfg(target_os = "windows")]
+                            match data {
+                                Data::ClipboardFile(clipboard::ClipboardFile::FileContentsResponse {
+                                    msg_flags,
+                                    stream_id,
+                                    requested_data,
+                                }) => {
+                                    stream
+                                        .send_with_raw(
+                                            &Data::ClipboardFile(
+                                                clipboard::ClipboardFile::FileContentsResponse {
+                                                    msg_flags,
+                                                    stream_id,
+                                                    requested_data: Vec::new(),
+                                                },
+                                            ),
+                                            Bytes::from(requested_data),
+                                        )
+                                        .await?;
+                                }
+                                Data::ClipboardFile(clipboard::ClipboardFile::FormatDataResponse {
+                                    msg_flags,
+                                    format_data,
+                                }) => {
+                                    stream
+                                        .send_with_raw(
+                                            &Data::ClipboardFile(
+                                                clipboard::ClipboardFile::FormatDataResponse {
+                                                    msg_flags,
+                                                    format_data: Vec::new(),
+                                                },
+                                            ),
+                                            Bytes::from(format_data),
+                                        )
+                                        .await?;
+                                }
+                                other => {
+                                    stream.send(&other).await?;
+                                }
+                            }
+                            #[cfg(not(target_os = "windows"))]
                             stream.send(&data).await?;
                         }
                     }

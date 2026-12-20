@@ -405,6 +405,8 @@ pub enum Data {
     ClipboardFile(ClipboardFile),
     ClipboardFileEnabled(bool),
     #[cfg(target_os = "windows")]
+    ClipboardFileFastPath(bool),
+    #[cfg(target_os = "windows")]
     ClipboardNonFile(Option<(String, Vec<ClipboardNonFile>)>),
     PrivacyModeState((i32, PrivacyModeState, String)),
     TestRendezvousServer,
@@ -1838,6 +1840,14 @@ where
 
     pub async fn send_raw(&mut self, data: Bytes) -> ResultType<()> {
         self.inner.send(data).await?;
+        Ok(())
+    }
+
+    pub async fn send_with_raw(&mut self, data: &Data, raw: Bytes) -> ResultType<()> {
+        let v = serde_json::to_vec(data)?;
+        self.inner.feed(bytes::Bytes::from(v)).await?;
+        self.inner.feed(raw).await?;
+        self.inner.flush().await?;
         Ok(())
     }
 

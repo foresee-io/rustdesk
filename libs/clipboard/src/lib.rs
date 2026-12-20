@@ -22,6 +22,7 @@ use thiserror::Error;
     all(target_os = "macos", feature = "unix-file-copy-paste")
 ))]
 pub mod context_send;
+pub mod pipe_ctrl;
 pub mod platform;
 #[cfg(any(
     target_os = "windows",
@@ -140,6 +141,7 @@ pub enum ClipboardFile {
 struct MsgChannel {
     peer_id: String,
     conn_id: i32,
+    fast_path: bool,
     #[allow(dead_code)]
     sender: UnboundedSender<ClipboardFile>,
     receiver: Arc<TokioMutex<UnboundedReceiver<ClipboardFile>>>,
@@ -197,6 +199,7 @@ pub fn get_rx_cliprdr_client(
             let msg_channel = MsgChannel {
                 peer_id: peer_id.to_owned(),
                 conn_id,
+                fast_path: false,
                 sender,
                 receiver,
             };
@@ -217,6 +220,7 @@ pub fn get_rx_cliprdr_server(conn_id: i32) -> Arc<TokioMutex<UnboundedReceiver<C
             let msg_channel = MsgChannel {
                 peer_id: "".to_string(),
                 conn_id,
+                fast_path: false,
                 sender,
                 receiver,
             };
@@ -231,6 +235,32 @@ pub fn remove_channel_by_conn_id(conn_id: i32) {
     if let Some(index) = lock.iter().position(|x| x.conn_id == conn_id) {
         lock.remove(index);
     }
+}
+
+pub fn set_conn_fast_path(conn_id: i32, enabled: bool) {
+    let mut lock = VEC_MSG_CHANNEL.write().unwrap();
+    if let Some(msg_channel) = lock.iter_mut().find(|x| x.conn_id == conn_id) {
+        msg_channel.fast_path = enabled;
+    } else if enabled {
+        let (sender, receiver) = unbounded_channel();
+        lock.push(MsgChannel {
+            peer_id: String::new(),
+            conn_id,
+            fast_path: true,
+            sender,
+            receiver: Arc::new(TokioMutex::new(receiver)),
+        });
+    }
+}
+
+pub fn is_conn_fast_path(conn_id: i32) -> bool {
+    VEC_MSG_CHANNEL
+        .read()
+        .unwrap()
+        .iter()
+        .find(|x| x.conn_id == conn_id)
+        .map(|x| x.fast_path)
+        .unwrap_or(false)
 }
 
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
