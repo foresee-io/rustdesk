@@ -165,15 +165,13 @@ impl fuser::Filesystem for FuseClient {
     }
 }
 
-/// fuse server
-/// provides a read-only file system
-#[derive(Debug)]
 #[derive(Debug)]
 struct FusePipeSlot {
     stream_id: i32,
     offset: u64,
     requested: u32,
     sent_at: Instant,
+    retries: u32,
     data: Option<Vec<u8>>,
     failed: bool,
 }
@@ -237,6 +235,8 @@ impl FusePipeCache {
     }
 }
 
+/// fuse server
+/// provides a read-only file system
 #[derive(Debug)]
 pub(crate) struct FuseServer {
     generation: AtomicU64,
@@ -662,6 +662,7 @@ impl FuseServer {
                 offset,
                 requested: chunk,
                 sent_at: Instant::now(),
+                retries: 0,
                 data: None,
                 failed: false,
             });
@@ -759,11 +760,39 @@ impl FuseServer {
                                 slot.data = Some(requested_data);
                                 self.pipe_cache.ctrl.on_response(rtt_us);
                                 self.fill_pipeline()?;
+                            } else if slot.retries < READ_RETRY as u32 {
+                                // Parity with the non-pipelined path: retry the failed
+                                // chunk a few times before giving up.
+                                slot.retries += 1;
+                                slot.sent_at = Instant::now();
+                                let (conn_id, clip_data_id, file_index, offset, requested) = (
+                                    self.pipe_cache.conn_id,
+                                    self.pipe_cache.clip_data_id,
+                                    self.pipe_cache.file_index,
+                                    slot.offset,
+                                    slot.requested,
+                                );
+                                self.pipe_cache.in_flight += 1;
+                                self.pipe_cache.in_flight_bytes += requested as u64;
+                                let request = ClipboardFile::FileContentsRequest {
+                                    stream_id,
+                                    list_index: file_index as i32,
+                                    dw_flags: 2,
+                                    n_position_low: (offset & (u32::MAX as u64)) as i32,
+                                    n_position_high: (offset >> 32) as i32,
+                                    cb_requested: requested as i32,
+                                    have_clip_data_id: true,
+                                    clip_data_id,
+                                };
+                                send_data(conn_id, request).map_err(|e| {
+                                    log::error!("failed to resend pipelined file contents request: {:?}", e);
+                                    std::io::Error::new(std::io::ErrorKind::Other, e)
+                                })?;
                             } else {
                                 slot.failed = true;
                             }
                         } else {
-                            log::debug!("pipelined stream id mismatch, ignore: {}", stream_id);
+                            log::trace!("pipelined stream id mismatch, ignore: {}", stream_id);
                         }
                     }
                     _ => {

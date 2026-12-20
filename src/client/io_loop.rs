@@ -105,6 +105,7 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     clip_bulk_queue: std::collections::VecDeque<Message>,
+    clip_bulk_since: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -160,6 +161,7 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
             clip_bulk_queue: std::collections::VecDeque::new(),
+            clip_bulk_since: None,
         }
     }
 
@@ -334,16 +336,33 @@ impl<T: InvokeUiSession> Remote<T> {
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             if let Some(bulk_msg) = self.handle_local_clipboard_msg(&mut peer, _msg).await {
-                                self.clip_bulk_queue.push_back(bulk_msg);
+                                self.push_clip_bulk(bulk_msg);
                             }
                         }
                         _ = tokio::task::yield_now(), if !self.clip_bulk_queue.is_empty() => {
-                            if let Ok(d) = self.receiver.try_recv() {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
-                                    break;
+                            // Bulk responses yield to UI messages unless the queue head has
+                            // waited CLIP_BULK_MAX_DELAY, so a busy UI channel cannot stall
+                            // the transfer until the peer's response timeout fires.
+                            let starving = self
+                                .clip_bulk_since
+                                .map(|t| t.elapsed() >= crate::common::CLIP_BULK_MAX_DELAY)
+                                .unwrap_or(false);
+                            let mut served_ui = false;
+                            if !starving {
+                                if let Ok(d) = self.receiver.try_recv() {
+                                    served_ui = true;
+                                    if !self.handle_msg_from_ui(d, &mut peer).await {
+                                        break;
+                                    }
                                 }
-                            } else if let Some(msg) = self.clip_bulk_queue.pop_front() {
-                                allow_err!(peer.send(&msg).await);
+                            }
+                            if !served_ui {
+                                if let Some(msg) = self.clip_bulk_queue.pop_front() {
+                                    allow_err!(peer.send(&msg).await);
+                                }
+                                if self.clip_bulk_queue.is_empty() {
+                                    self.clip_bulk_since = None;
+                                }
                             }
                         }
                         _ = self.timer.tick() => {
@@ -573,6 +592,14 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         None
+    }
+
+    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+    fn push_clip_bulk(&mut self, msg: Message) {
+        if self.clip_bulk_queue.is_empty() {
+            self.clip_bulk_since = Some(Instant::now());
+        }
+        self.clip_bulk_queue.push_back(msg);
     }
 
     fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
@@ -1817,13 +1844,17 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         self.handler.handle_peer_info(pi);
+                        // Skip when this session has no clipboard channel (non-default
+                        // handlers), or set_conn_fast_path would create an orphan stub.
                         #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-                        clipboard::set_conn_fast_path(
-                            self.client_conn_id,
-                            crate::is_support_cliprdr_fast_path!(
-                                self.handler.lc.read().unwrap().version
-                            ),
-                        );
+                        if self.client_conn_id != 0 {
+                            clipboard::set_conn_fast_path(
+                                self.client_conn_id,
+                                crate::is_support_cliprdr_fast_path!(
+                                    self.handler.lc.read().unwrap().version
+                                ),
+                            );
+                        }
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2942,7 +2973,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             ..
                         }))
                     ) {
-                        self.clip_bulk_queue.push_back(msg);
+                        self.push_clip_bulk(msg);
                     } else {
                         allow_err!(_peer.send(&msg).await);
                     }

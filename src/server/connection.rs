@@ -500,6 +500,7 @@ pub struct Connection<'a> {
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
     clip_bulk_queue: std::collections::VecDeque<Message>,
+    clip_bulk_since: Option<Instant>,
 }
 
 impl ConnInner {
@@ -676,6 +677,7 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
             clip_bulk_queue: std::collections::VecDeque::new(),
+            clip_bulk_since: None,
             tx_input,
             video_ack_required: false,
             server_audit_conn: "".to_owned(),
@@ -1018,7 +1020,7 @@ impl Connection<'_> {
                                         hbb_common::get_version_number(&conn.lr.version),
                                     );
                                     if matches!(&clip, clipboard::ClipboardFile::FileContentsResponse { .. }) {
-                                        conn.clip_bulk_queue.push_back(clip_2_msg(clip));
+                                        conn.push_clip_bulk(clip_2_msg(clip));
                                     } else {
                                         allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
                                     }
@@ -1332,18 +1334,35 @@ impl Connection<'_> {
                     }
                 },
                 _ = tokio::task::yield_now(), if !conn.clip_bulk_queue.is_empty() => {
-                    if let Ok((instant, value)) = rx_video.try_recv() {
-                        if !conn.video_ack_required {
-                            if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                    // Bulk responses yield to video frames unless the queue head has
+                    // waited CLIP_BULK_MAX_DELAY, so a busy video stream cannot stall
+                    // the transfer until the peer's response timeout fires.
+                    let starving = conn
+                        .clip_bulk_since
+                        .map(|t| t.elapsed() >= crate::common::CLIP_BULK_MAX_DELAY)
+                        .unwrap_or(false);
+                    let mut served_video = false;
+                    if !starving {
+                        if let Ok((instant, value)) = rx_video.try_recv() {
+                            served_video = true;
+                            if !conn.video_ack_required {
+                                if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                    video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                                }
+                            }
+                            if let Err(err) = conn.stream.send(&value as &Message).await {
+                                conn.on_close(&err.to_string(), true).await;
+                                break;
                             }
                         }
-                        if let Err(err) = conn.stream.send(&value as &Message).await {
-                            conn.on_close(&err.to_string(), true).await;
-                            break;
+                    }
+                    if !served_video {
+                        if let Some(msg) = conn.clip_bulk_queue.pop_front() {
+                            allow_err!(conn.stream.send(&msg).await);
                         }
-                    } else if let Some(msg) = conn.clip_bulk_queue.pop_front() {
-                        allow_err!(conn.stream.send(&msg).await);
+                        if conn.clip_bulk_queue.is_empty() {
+                            conn.clip_bulk_since = None;
+                        }
                     }
                 }
             }
@@ -2584,6 +2603,14 @@ impl Connection<'_> {
         );
     }
 
+    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+    fn push_clip_bulk(&mut self, msg: Message) {
+        if self.clip_bulk_queue.is_empty() {
+            self.clip_bulk_since = Some(Instant::now());
+        }
+        self.clip_bulk_queue.push_back(msg);
+    }
+
     #[inline]
     fn send_to_cm(&mut self, data: ipc::Data) {
         self.tx_to_cm.send(data).ok();
@@ -3733,7 +3760,7 @@ impl Connection<'_> {
                                         ..
                                     }))
                                 ) {
-                                    self.clip_bulk_queue.push_back(msg);
+                                    self.push_clip_bulk(msg);
                                 } else {
                                     self.send(msg).await;
                                 }

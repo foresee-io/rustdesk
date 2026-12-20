@@ -1843,6 +1843,13 @@ where
         Ok(())
     }
 
+    /// Sends `data` as one JSON frame immediately followed by `raw` as a separate
+    /// binary frame, so bulk payloads skip JSON encoding. The message variant is
+    /// the marker that a raw frame follows, the same convention as
+    /// `Data::FileBlockFromCM`:
+    /// - Sender: `send_with_raw(&Data::ClipboardFile(FileContentsResponse { requested_data: vec![], .. }), payload)`
+    /// - Receiver: `next()` returns the message, then `next_raw()` returns the payload
+    /// Both IPC endpoints live in the same installation and are upgraded together.
     pub async fn send_with_raw(&mut self, data: &Data, raw: Bytes) -> ResultType<()> {
         let v = serde_json::to_vec(data)?;
         self.inner.feed(bytes::Bytes::from(v)).await?;

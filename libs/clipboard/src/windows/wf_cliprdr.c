@@ -61,7 +61,8 @@
  * serv_files.rs). Larger IStream reads are split into requests of this size. */
 #define WF_CLIPRDR_MAX_RANGE_READ (16u * 1024u * 1024u)
 /* Fast-path pipelined read-ahead parameters (for peers >= MIN_VER_CLIPRDR_FAST_PATH).
- * Validated in netbench:
+ * Cross-language mirror of libs/clipboard/src/pipe_ctrl.rs (used by the unix
+ * implementations); keep both in sync. Validated in netbench:
  * - Adaptive chunk size: 256 KiB (slow link/startup) -> 1 MiB (fast link).
  * - Adaptive window: 1..24 in flight, bounded by <= 8 MiB in flight bytes, 32 ring slots.
  * - Microsecond QPC RTT with 40 ms queue delay target (< VideoQoS 50 ms ideal ceiling). */
@@ -75,17 +76,18 @@
 #define WF_CLIPRDR_PIPE_TARGET_QUEUE_US 40000ull
 #define WF_CLIPRDR_PIPE_GROW_QUEUE_US 15000ull
 
+/* Initialized once in wf_cliprdr_init; stays 0 (GetTickCount64 fallback) if QPC is unavailable. */
+static LARGE_INTEGER g_pipe_qpc_freq = { 0 };
+
 static ULONGLONG wf_cliprdr_now_us(void)
 {
-	static LARGE_INTEGER freq = { 0 };
 	LARGE_INTEGER counter;
-	if (freq.QuadPart == 0)
-		QueryPerformanceFrequency(&freq);
-	QueryPerformanceCounter(&counter);
-	if (freq.QuadPart == 0)
+	if (g_pipe_qpc_freq.QuadPart == 0)
 		return GetTickCount64() * 1000ull;
-	return (ULONGLONG)((counter.QuadPart / freq.QuadPart) * 1000000ull +
-					   ((counter.QuadPart % freq.QuadPart) * 1000000ull) / freq.QuadPart);
+	QueryPerformanceCounter(&counter);
+	return (ULONGLONG)((counter.QuadPart / g_pipe_qpc_freq.QuadPart) * 1000000ull +
+					   ((counter.QuadPart % g_pipe_qpc_freq.QuadPart) * 1000000ull) /
+						   g_pipe_qpc_freq.QuadPart);
 }
 
 extern BOOL wf_cliprdr_is_fast_path_conn(UINT32 connID);
@@ -862,7 +864,9 @@ static HRESULT wf_cliprdr_stream_read_pipelined(IStream *This, BYTE *pv, ULONG c
 	if (!clipboard || !clipboard->pipe_lock_init)
 		return E_UNEXPECTED;
 
-	timeout_ms = clipboard->context ? clipboard->context->ResponseWaitTimeoutSecs * 1000u : 30000u;
+	/* Same unconditional dereference as the pre-existing wait_response_event:
+	 * context is assigned in wf_cliprdr_init before any stream can be read. */
+	timeout_ms = clipboard->context->ResponseWaitTimeoutSecs * 1000u;
 
 	EnterCriticalSection(&clipboard->pipe_lock);
 
@@ -2854,6 +2858,8 @@ static BOOL wf_cliprdr_read_file_cached(wfClipboard *clipboard, const WCHAR *fil
 	{
 		if (clipboard)
 			wf_cliprdr_close_cached_read_file(clipboard);
+		/* Wider sharing than the old per-request open: files held open by other
+		 * applications stay servable while they are copied out. */
 		hFile = CreateFileW(file_name, GENERIC_READ,
 							FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
 							OPEN_EXISTING,
@@ -4710,6 +4716,7 @@ BOOL wf_cliprdr_init(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 		goto error;
 	clipboard->req_f_received = FALSE;
 
+	QueryPerformanceFrequency(&g_pipe_qpc_freq);
 	InitializeCriticalSection(&clipboard->pipe_lock);
 	InitializeConditionVariable(&clipboard->pipe_cv);
 	clipboard->pipe_lock_init = TRUE;
@@ -4793,6 +4800,9 @@ BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 
 	if (clipboard->pipe_lock_init)
 	{
+		/* Requires that no CliprdrStream_Read is still blocked on pipe_cv: deleting
+		 * a critical section with waiters is undefined behavior. Normal teardown
+		 * releases the streams (CliprdrStream_Delete) before uninit runs. */
 		wf_pipe_reset(clipboard);
 		DeleteCriticalSection(&clipboard->pipe_lock);
 		clipboard->pipe_lock_init = FALSE;

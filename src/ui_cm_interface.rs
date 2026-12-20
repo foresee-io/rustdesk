@@ -931,6 +931,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             task_runner.run().await;
         }
         if task_runner.conn_id > 0 {
+            // Sweep the fast-path stub channel `set_conn_fast_path` may have created
+            // for connections that were never authorized (no `get_rx_cliprdr_server`
+            // run registered the usual cleanup). No-op when the channel is already gone.
+            #[cfg(target_os = "windows")]
+            clipboard::remove_channel_by_conn_id(task_runner.conn_id);
             task_runner
                 .cm
                 .remove_connection(task_runner.conn_id, task_runner.close);

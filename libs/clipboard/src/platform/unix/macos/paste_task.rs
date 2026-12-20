@@ -49,8 +49,12 @@ pub struct FileContentsResponse {
 struct MacPipeSlot {
     stream_id: i32,
     conn_id: i32,
+    list_index: i32,
+    clip_data_id: i32,
+    offset: u64,
     requested: u32,
     sent_at: Instant,
+    retries: usize,
     data: Option<Vec<u8>>,
     failed: bool,
 }
@@ -718,12 +722,16 @@ impl PasteTaskHandle {
                 have_clip_data_id: true,
                 clip_data_id,
             };
-            allow_err!(send_data(conn_id, request));
+            send_data(conn_id, request)?;
             self.progress.pipe_slots.push_back(MacPipeSlot {
                 stream_id,
                 conn_id,
+                list_index,
+                clip_data_id,
+                offset,
                 requested: cb_requested,
                 sent_at: Instant::now(),
+                retries: 0,
                 data: None,
                 failed: false,
             });
@@ -756,13 +764,39 @@ impl PasteTaskHandle {
             .pipe_in_flight_bytes
             .saturating_sub(slot.requested as u64);
 
-        if file_contents.msg_flags != 0x01
-            || file_contents.requested_data.len() > slot.requested as usize
+        if file_contents.msg_flags == 0x01
+            && file_contents.requested_data.len() <= slot.requested as usize
         {
-            slot.failed = true;
-        } else {
             slot.data = Some(file_contents.requested_data);
             self.progress.pipe_ctrl.on_response(rtt_us);
+        } else if slot.retries < RECV_RETRY_TIMES {
+            // Parity with the non-pipelined path: retry the failed chunk a few
+            // times before giving up.
+            slot.retries += 1;
+            slot.sent_at = Instant::now();
+            let (conn_id, list_index, clip_data_id, offset, requested) = (
+                slot.conn_id,
+                slot.list_index,
+                slot.clip_data_id,
+                slot.offset,
+                slot.requested,
+            );
+            self.progress.pipe_in_flight += 1;
+            self.progress.pipe_in_flight_bytes += requested as u64;
+            self.progress.last_sent_time = Instant::now();
+            let request = ClipboardFile::FileContentsRequest {
+                stream_id: slot.stream_id,
+                list_index,
+                dw_flags: 2,
+                n_position_low: (offset & (u32::MAX as u64)) as i32,
+                n_position_high: (offset >> 32) as i32,
+                cb_requested: requested as _,
+                have_clip_data_id: true,
+                clip_data_id,
+            };
+            send_data(conn_id, request)?;
+        } else {
+            slot.failed = true;
         }
 
         // Drain completed head slots in order.

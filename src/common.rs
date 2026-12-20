@@ -188,9 +188,20 @@ pub fn is_support_file_copy_paste_num(ver: i64) -> bool {
     ver >= hbb_common::get_version_number("1.3.8")
 }
 
-/// Minimum peer version required for the fast clipboard file transfer path
-/// (pipelined read-ahead with adaptive window over binary IPC).
-pub const MIN_VER_CLIPRDR_FAST_PATH: &str = "1.5.5";
+/// Minimum version required on BOTH peers for the fast clipboard file transfer
+/// path (pipelined read-ahead with adaptive window over binary IPC). This build
+/// must also carry this version (see Cargo.toml), so the gate only opens when
+/// both ends reached the baseline.
+pub const MIN_VER_CLIPRDR_FAST_PATH: &str = "1.5.6";
+
+/// Upper bound on how long a queued clipboard bulk message may be held back
+/// behind video/UI traffic before it is force-sent. 100 ms guarantees >= 10
+/// bulk messages/s per connection in the worst case, which keeps the peer's
+/// per-chunk wait far below its response timeout (ResponseWaitTimeoutSecs,
+/// default 30 s) and still yields >= 10 MiB/s with 1 MiB adaptive chunks,
+/// while capping the forced-send share at a negligible fraction of the video
+/// frame rate.
+pub const CLIP_BULK_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[macro_export]
 macro_rules! is_support_cliprdr_fast_path {
@@ -3680,14 +3691,14 @@ mod tests {
     #[test]
     fn test_cliprdr_fast_path_version_macro() {
         assert!(!is_support_cliprdr_fast_path("1.3.8"));
-        assert!(!is_support_cliprdr_fast_path("1.5.4"));
-        assert!(is_support_cliprdr_fast_path("1.5.5"));
+        assert!(!is_support_cliprdr_fast_path("1.5.5"));
+        assert!(is_support_cliprdr_fast_path("1.5.6"));
         assert!(is_support_cliprdr_fast_path("1.6.0"));
         assert!(!is_support_cliprdr_fast_path!(
-            hbb_common::get_version_number("1.5.4")
+            hbb_common::get_version_number("1.5.5")
         ));
         assert!(is_support_cliprdr_fast_path!(
-            hbb_common::get_version_number("1.5.5")
+            hbb_common::get_version_number("1.5.6")
         ));
     }
 }
