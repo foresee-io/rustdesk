@@ -4254,9 +4254,16 @@ wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
 		// belongs to the new copy, so reading it would splice another file into this one.
 		bIsStreamFile = FALSE;
 	}
-	else if (clipboard->file_list_is_stream == 0)
+	else if (clipboard->file_list_is_stream == 0 ||
+			 (fileContentsRequest->listIndex < clipboard->nFiles &&
+			  clipboard->file_names &&
+			  clipboard->file_names[fileContentsRequest->listIndex]))
 	{
-		// Already confirmed this clipboard holds regular disk files (CF_HDROP), skip OLE round-trip.
+		// Regular disk files obtained from CF_HDROP: read directly via the cached
+		// file handle rather than per-chunk OLE IStream RPC. Explorer advertises
+		// CFSTR_FILECONTENTS on lindex=0 for single files, which would otherwise
+		// bypass wf_cliprdr_read_file_cached on every chunk.
+		clipboard->file_list_is_stream = 0;
 		bIsStreamFile = FALSE;
 	}
 	else
