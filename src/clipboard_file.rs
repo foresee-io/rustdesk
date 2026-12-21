@@ -177,6 +177,101 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
                 ..Default::default()
             }
         }
+        ClipboardFile::StreamStart {
+            stream_id,
+            list_index,
+            offset,
+            have_clip_data_id,
+            clip_data_id,
+            initial_credits,
+            block_size,
+        } => Message {
+            union: Some(message::Union::Cliprdr(Cliprdr {
+                union: Some(cliprdr::Union::StreamStart(CliprdrStreamStart {
+                    stream_id,
+                    list_index,
+                    offset,
+                    have_clip_data_id,
+                    clip_data_id,
+                    initial_credits,
+                    block_size,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        ClipboardFile::StreamCredit {
+            stream_id,
+            add_bytes,
+            block_size,
+        } => Message {
+            union: Some(message::Union::Cliprdr(Cliprdr {
+                union: Some(cliprdr::Union::StreamCredit(CliprdrStreamCredit {
+                    stream_id,
+                    add_bytes,
+                    block_size,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        ClipboardFile::StreamCancel { stream_id } => Message {
+            union: Some(message::Union::Cliprdr(Cliprdr {
+                union: Some(cliprdr::Union::StreamCancel(CliprdrStreamCancel {
+                    stream_id,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        ClipboardFile::StreamBlock {
+            stream_id,
+            list_index,
+            offset,
+            raw_len,
+            data,
+            compressed,
+            blk_id,
+        } => Message {
+            union: Some(message::Union::Cliprdr(Cliprdr {
+                union: Some(cliprdr::Union::StreamBlock(CliprdrStreamBlock {
+                    stream_id,
+                    list_index,
+                    offset,
+                    raw_len,
+                    block: hbb_common::protobuf::MessageField::some(FileTransferBlock {
+                        data: data.into(),
+                        compressed,
+                        blk_id,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        ClipboardFile::StreamDone {
+            stream_id,
+            list_index,
+            error,
+            fallback_pull,
+        } => Message {
+            union: Some(message::Union::Cliprdr(Cliprdr {
+                union: Some(cliprdr::Union::StreamDone(CliprdrStreamDone {
+                    stream_id,
+                    list_index,
+                    error,
+                    fallback_pull,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
     }
 }
 
@@ -220,6 +315,41 @@ pub fn msg_2_clip(msg: Cliprdr) -> Option<ClipboardFile> {
             })
         }
         Some(cliprdr::Union::TryEmpty(_)) => Some(ClipboardFile::TryEmpty),
+        Some(cliprdr::Union::StreamStart(data)) => Some(ClipboardFile::StreamStart {
+            stream_id: data.stream_id,
+            list_index: data.list_index,
+            offset: data.offset,
+            have_clip_data_id: data.have_clip_data_id,
+            clip_data_id: data.clip_data_id,
+            initial_credits: data.initial_credits,
+            block_size: data.block_size,
+        }),
+        Some(cliprdr::Union::StreamCredit(data)) => Some(ClipboardFile::StreamCredit {
+            stream_id: data.stream_id,
+            add_bytes: data.add_bytes,
+            block_size: data.block_size,
+        }),
+        Some(cliprdr::Union::StreamCancel(data)) => Some(ClipboardFile::StreamCancel {
+            stream_id: data.stream_id,
+        }),
+        Some(cliprdr::Union::StreamBlock(data)) => {
+            let blk = data.block.into_option().unwrap_or_default();
+            Some(ClipboardFile::StreamBlock {
+                stream_id: data.stream_id,
+                list_index: data.list_index,
+                offset: data.offset,
+                raw_len: data.raw_len,
+                data: blk.data.into(),
+                compressed: blk.compressed,
+                blk_id: blk.blk_id,
+            })
+        }
+        Some(cliprdr::Union::StreamDone(data)) => Some(ClipboardFile::StreamDone {
+            stream_id: data.stream_id,
+            list_index: data.list_index,
+            error: data.error,
+            fallback_pull: data.fallback_pull,
+        }),
         _ => None,
     }
 }
@@ -259,7 +389,9 @@ pub fn clear_file_size_flags_for_old_peer(clip: ClipboardFile, peer_version: i64
 pub fn is_file_data_request(msg: &Cliprdr) -> bool {
     matches!(
         msg.union,
-        Some(cliprdr::Union::FormatDataRequest(_)) | Some(cliprdr::Union::FileContentsRequest(_))
+        Some(cliprdr::Union::FormatDataRequest(_))
+            | Some(cliprdr::Union::FileContentsRequest(_))
+            | Some(cliprdr::Union::StreamStart(_))
     )
 }
 
@@ -440,6 +572,14 @@ pub mod unix_file_clip {
                 requested_data,
                 ..
             } => {
+                if clipboard::stream_rx::global().on_file_contents_response(
+                    conn_id,
+                    msg_flags,
+                    stream_id,
+                    requested_data.clone(),
+                ) {
+                    return vec![];
+                }
                 log::debug!(
                     "file contents response: msg_flags: {}, stream_id: {}",
                     msg_flags,
@@ -455,6 +595,73 @@ pub mod unix_file_clip {
                 {
                     log::error!("failed to handle file contents response: {:?}", e);
                 }
+            }
+            ClipboardFile::StreamStart {
+                stream_id,
+                list_index,
+                offset,
+                have_clip_data_id,
+                clip_data_id,
+                initial_credits,
+                block_size,
+            } => {
+                clipboard::stream_tx::global().start_stream(
+                    conn_id,
+                    clipboard::stream_tx::StreamStartReq {
+                        stream_id,
+                        list_index,
+                        offset,
+                        have_clip_data_id,
+                        clip_data_id,
+                        initial_credits,
+                        block_size,
+                    },
+                    serv_files::resolver(),
+                    move |out| clipboard::send_data(conn_id, out),
+                );
+            }
+            ClipboardFile::StreamCredit {
+                stream_id,
+                add_bytes,
+                block_size,
+            } => {
+                clipboard::stream_tx::global().on_credit(conn_id, stream_id, add_bytes, block_size);
+            }
+            ClipboardFile::StreamCancel { stream_id } => {
+                clipboard::stream_tx::global().on_cancel(conn_id, stream_id);
+            }
+            ClipboardFile::StreamBlock {
+                stream_id,
+                list_index,
+                offset,
+                raw_len,
+                data,
+                compressed,
+                ..
+            } => {
+                clipboard::stream_rx::global().on_stream_block(
+                    conn_id,
+                    stream_id,
+                    list_index,
+                    offset,
+                    raw_len,
+                    data,
+                    compressed,
+                );
+            }
+            ClipboardFile::StreamDone {
+                stream_id,
+                list_index,
+                error,
+                fallback_pull,
+            } => {
+                clipboard::stream_rx::global().on_stream_done(
+                    conn_id,
+                    stream_id,
+                    list_index,
+                    error,
+                    fallback_pull,
+                );
             }
             ClipboardFile::NotifyCallback {
                 r#type,
@@ -505,6 +712,16 @@ mod tests {
             cb_requested: 0,
             have_clip_data_id: false,
             clip_data_id: 0,
+        }));
+
+        assert!(is_request(ClipboardFile::StreamStart {
+            stream_id: 1,
+            list_index: 0,
+            offset: 0,
+            have_clip_data_id: false,
+            clip_data_id: 0,
+            initial_credits: 1024,
+            block_size: 1024,
         }));
 
         // Messages that carry the peer's own clipboard files must stay allowed.
@@ -562,5 +779,56 @@ mod tests {
 
         assert_eq!(send("1.2.3"), expected);
         assert_eq!(send("1.3.8"), fgd);
+    }
+
+    #[test]
+    fn test_stream_messages_roundtrip() {
+        let cases = vec![
+            ClipboardFile::StreamStart {
+                stream_id: 1,
+                list_index: 2,
+                offset: 4096,
+                have_clip_data_id: true,
+                clip_data_id: 77,
+                initial_credits: 1024 * 1024,
+                block_size: 128 * 1024,
+            },
+            ClipboardFile::StreamCredit {
+                stream_id: 1,
+                add_bytes: 256 * 1024,
+                block_size: 256 * 1024,
+            },
+            ClipboardFile::StreamCancel { stream_id: 1 },
+            ClipboardFile::StreamBlock {
+                stream_id: 1,
+                list_index: 2,
+                offset: 4096,
+                raw_len: 5,
+                data: b"hello".to_vec(),
+                compressed: true,
+                blk_id: 3,
+            },
+            ClipboardFile::StreamDone {
+                stream_id: 1,
+                list_index: 4,
+                error: "oops".to_string(),
+                fallback_pull: true,
+            },
+        ];
+        for case in cases {
+            let msg = clip_2_msg(case);
+            let Some(message::Union::Cliprdr(c)) = msg.union else {
+                panic!("expected Cliprdr union");
+            };
+            let decoded = msg_2_clip(c).expect("expected Some(ClipboardFile)");
+            assert!(matches!(
+                decoded,
+                ClipboardFile::StreamStart { .. }
+                    | ClipboardFile::StreamCredit { .. }
+                    | ClipboardFile::StreamCancel { .. }
+                    | ClipboardFile::StreamBlock { .. }
+                    | ClipboardFile::StreamDone { .. }
+            ));
+        }
     }
 }

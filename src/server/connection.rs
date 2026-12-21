@@ -499,8 +499,7 @@ pub struct Connection<'a> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
-    clip_bulk_queue: std::collections::VecDeque<Message>,
-    clip_bulk_since: Option<Instant>,
+    clip_bulk_queue: crate::common::BulkSendQueue,
 }
 
 impl ConnInner {
@@ -676,8 +675,7 @@ impl Connection<'_> {
             disable_keyboard: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
-            clip_bulk_queue: std::collections::VecDeque::new(),
-            clip_bulk_since: None,
+            clip_bulk_queue: crate::common::BulkSendQueue::new(),
             tx_input,
             video_ack_required: false,
             server_audit_conn: "".to_owned(),
@@ -1019,8 +1017,12 @@ impl Connection<'_> {
                                         clip,
                                         hbb_common::get_version_number(&conn.lr.version),
                                     );
-                                    if matches!(&clip, clipboard::ClipboardFile::FileContentsResponse { .. }) {
-                                        conn.push_clip_bulk(clip_2_msg(clip));
+                                    if matches!(
+                                        &clip,
+                                        clipboard::ClipboardFile::FileContentsResponse { .. }
+                                            | clipboard::ClipboardFile::StreamBlock { .. }
+                                    ) {
+                                        conn.clip_bulk_queue.push(clip_2_msg(clip));
                                     } else {
                                         allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
                                     }
@@ -1337,10 +1339,7 @@ impl Connection<'_> {
                     // Bulk responses yield to video frames unless the queue head has
                     // waited CLIP_BULK_MAX_DELAY, so a busy video stream cannot stall
                     // the transfer until the peer's response timeout fires.
-                    let starving = conn
-                        .clip_bulk_since
-                        .map(|t| t.elapsed() >= crate::common::CLIP_BULK_MAX_DELAY)
-                        .unwrap_or(false);
+                    let starving = conn.clip_bulk_queue.is_starving();
                     let mut served_video = false;
                     if !starving {
                         if let Ok((instant, value)) = rx_video.try_recv() {
@@ -1359,9 +1358,6 @@ impl Connection<'_> {
                     if !served_video {
                         if let Some(msg) = conn.clip_bulk_queue.pop_front() {
                             allow_err!(conn.stream.send(&msg).await);
-                        }
-                        if conn.clip_bulk_queue.is_empty() {
-                            conn.clip_bulk_since = None;
                         }
                     }
                 }
@@ -2603,14 +2599,6 @@ impl Connection<'_> {
         );
     }
 
-    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-    fn push_clip_bulk(&mut self, msg: Message) {
-        if self.clip_bulk_queue.is_empty() {
-            self.clip_bulk_since = Some(Instant::now());
-        }
-        self.clip_bulk_queue.push_back(msg);
-    }
-
     #[inline]
     fn send_to_cm(&mut self, data: ipc::Data) {
         self.tx_to_cm.send(data).ok();
@@ -3756,11 +3744,14 @@ impl Connection<'_> {
                                 if matches!(
                                     msg.union,
                                     Some(message::Union::Cliprdr(Cliprdr {
-                                        union: Some(cliprdr::Union::FileContentsResponse(_)),
+                                        union: Some(
+                                            cliprdr::Union::FileContentsResponse(_)
+                                                | cliprdr::Union::StreamBlock(_)
+                                        ),
                                         ..
                                     }))
                                 ) {
-                                    self.push_clip_bulk(msg);
+                                    self.clip_bulk_queue.push(msg);
                                 } else {
                                     self.send(msg).await;
                                 }
@@ -6880,6 +6871,29 @@ async fn start_ipc(
                                     },
                                 ))?;
                             }
+                            #[cfg(target_os = "windows")]
+                            ipc::Data::ClipboardFile(clipboard::ClipboardFile::StreamBlock {
+                                stream_id,
+                                list_index,
+                                offset,
+                                raw_len,
+                                data: _,
+                                compressed,
+                                blk_id,
+                            }) => {
+                                let raw_data = stream.next_raw().await?;
+                                tx_from_cm.send(ipc::Data::ClipboardFile(
+                                    clipboard::ClipboardFile::StreamBlock {
+                                        stream_id,
+                                        list_index,
+                                        offset,
+                                        raw_len,
+                                        data: raw_data.to_vec(),
+                                        compressed,
+                                        blk_id,
+                                    },
+                                ))?;
+                            }
                             _ => {
                                 tx_from_cm.send(data)?;
                             }
@@ -6895,8 +6909,7 @@ async fn start_ipc(
                             file_num,
                             data,
                             compressed}) = data {
-                                stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
-                                stream.send_raw(data).await?;
+                                stream.send_with_raw(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed}), data).await?;
                         } else {
                             #[cfg(target_os = "windows")]
                             match data {
@@ -6931,6 +6944,32 @@ async fn start_ipc(
                                                 },
                                             ),
                                             Bytes::from(format_data),
+                                        )
+                                        .await?;
+                                }
+                                Data::ClipboardFile(clipboard::ClipboardFile::StreamBlock {
+                                    stream_id,
+                                    list_index,
+                                    offset,
+                                    raw_len,
+                                    data,
+                                    compressed,
+                                    blk_id,
+                                }) => {
+                                    stream
+                                        .send_with_raw(
+                                            &Data::ClipboardFile(
+                                                clipboard::ClipboardFile::StreamBlock {
+                                                    stream_id,
+                                                    list_index,
+                                                    offset,
+                                                    raw_len,
+                                                    data: Vec::new(),
+                                                    compressed,
+                                                    blk_id,
+                                                },
+                                            ),
+                                            Bytes::from(data),
                                         )
                                         .await?;
                                 }

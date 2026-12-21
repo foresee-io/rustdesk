@@ -188,10 +188,8 @@ pub fn is_support_file_copy_paste_num(ver: i64) -> bool {
     ver >= hbb_common::get_version_number("1.3.8")
 }
 
-/// Minimum version required on BOTH peers for the fast clipboard file transfer
-/// path (pipelined read-ahead with adaptive window over binary IPC). This build
-/// must also carry this version (see Cargo.toml), so the gate only opens when
-/// both ends reached the baseline.
+/// Minimum version required on both peers for the clipboard fast-path transfer
+/// (credit-driven push streaming with fallback pipelined pull over binary IPC).
 pub const MIN_VER_CLIPRDR_FAST_PATH: &str = "1.5.6";
 
 /// Upper bound on how long a queued clipboard bulk message may be held back
@@ -202,6 +200,51 @@ pub const MIN_VER_CLIPRDR_FAST_PATH: &str = "1.5.6";
 /// while capping the forced-send share at a negligible fraction of the video
 /// frame rate.
 pub const CLIP_BULK_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Shared bulk-message send queue used by both server (`connection.rs`) and
+/// client (`io_loop.rs`) so large clipboard payloads yield to video/UI traffic
+/// without starving past `CLIP_BULK_MAX_DELAY`.
+#[derive(Default)]
+pub struct BulkSendQueue {
+    queue: std::collections::VecDeque<Message>,
+    since: Option<std::time::Instant>,
+}
+
+impl BulkSendQueue {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn push(&mut self, msg: Message) {
+        if self.queue.is_empty() {
+            self.since = Some(std::time::Instant::now());
+        }
+        self.queue.push_back(msg);
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    #[inline]
+    pub fn is_starving(&self) -> bool {
+        self.since
+            .map(|t| t.elapsed() >= CLIP_BULK_MAX_DELAY)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<Message> {
+        let msg = self.queue.pop_front();
+        if self.queue.is_empty() {
+            self.since = None;
+        }
+        msg
+    }
+}
 
 #[macro_export]
 macro_rules! is_support_cliprdr_fast_path {
@@ -3700,5 +3743,23 @@ mod tests {
         assert!(is_support_cliprdr_fast_path!(
             hbb_common::get_version_number("1.5.6")
         ));
+    }
+
+    #[test]
+    fn test_bulk_send_queue() {
+        let mut q = BulkSendQueue::new();
+        assert!(q.is_empty());
+        assert!(!q.is_starving());
+        assert!(q.pop_front().is_none());
+
+        q.push(Message::new());
+        assert!(!q.is_empty());
+        assert!(!q.is_starving());
+        q.push(Message::new());
+        assert!(q.pop_front().is_some());
+        assert!(!q.is_empty());
+        assert!(q.pop_front().is_some());
+        assert!(q.is_empty());
+        assert!(!q.is_starving());
     }
 }

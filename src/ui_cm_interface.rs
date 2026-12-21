@@ -661,6 +661,17 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                                 break;
                                             }
                                         }
+                                        clipboard::ClipboardFile::StreamBlock {
+                                            data,
+                                            ..
+                                        } => {
+                                            if let Ok(bytes) = self.stream.next_raw().await {
+                                                *data = bytes.to_vec();
+                                            } else {
+                                                log::error!("error receiving ClipboardFile::StreamBlock data");
+                                                break;
+                                            }
+                                        }
                                         _ => {}
                                     }
                                     let is_stopping_allowed = _clip.is_beginning_message();
@@ -769,19 +780,17 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     // (the default for IPC connections) adds a length prefix, so send_raw(Bytes::new())
                     // sends a 1-byte frame that next_raw() can correctly receive as empty data.
                     if let Data::FileBlockFromCM { id, file_num, ref data, compressed, conn_id } = data {
-                        // Send metadata first (data field is skipped by serde), then raw data bytes
-                        if let Err(e) = self.stream.send(&Data::FileBlockFromCM {
-                            id,
-                            file_num,
-                            data: bytes::Bytes::new(), // placeholder, skipped by serde
-                            compressed,
-                            conn_id,
-                        }).await {
-                            log::error!("error sending FileBlockFromCM metadata: {}", e);
-                            break;
-                        }
-                        if let Err(e) = self.stream.send_raw(data.clone()).await {
-                            log::error!("error sending FileBlockFromCM data: {}", e);
+                        if let Err(e) = self.stream.send_with_raw(
+                            &Data::FileBlockFromCM {
+                                id,
+                                file_num,
+                                data: bytes::Bytes::new(), // placeholder, skipped by serde
+                                compressed,
+                                conn_id,
+                            },
+                            data.clone(),
+                        ).await {
+                            log::error!("error sending FileBlockFromCM: {}", e);
                             break;
                         }
                         continue;
@@ -830,6 +839,38 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 .await
                             {
                                 log::error!("error sending ClipboardFile::FormatDataResponse: {}", e);
+                                break;
+                            }
+                            continue;
+                        }
+                        Data::ClipboardFile(clipboard::ClipboardFile::StreamBlock {
+                            stream_id,
+                            list_index,
+                            offset,
+                            raw_len,
+                            data,
+                            compressed,
+                            blk_id,
+                        }) => {
+                            if let Err(e) = self
+                                .stream
+                                .send_with_raw(
+                                    &Data::ClipboardFile(
+                                        clipboard::ClipboardFile::StreamBlock {
+                                            stream_id,
+                                            list_index,
+                                            offset,
+                                            raw_len,
+                                            data: Vec::new(),
+                                            compressed,
+                                            blk_id,
+                                        },
+                                    ),
+                                    bytes::Bytes::from(data),
+                                )
+                                .await
+                            {
+                                log::error!("error sending ClipboardFile::StreamBlock: {}", e);
                                 break;
                             }
                             continue;

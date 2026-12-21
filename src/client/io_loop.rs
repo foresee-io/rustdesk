@@ -104,8 +104,7 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
-    clip_bulk_queue: std::collections::VecDeque<Message>,
-    clip_bulk_since: Option<Instant>,
+    clip_bulk_queue: crate::common::BulkSendQueue,
 }
 
 #[derive(Default)]
@@ -160,8 +159,7 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
-            clip_bulk_queue: std::collections::VecDeque::new(),
-            clip_bulk_since: None,
+            clip_bulk_queue: crate::common::BulkSendQueue::new(),
         }
     }
 
@@ -336,17 +334,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             if let Some(bulk_msg) = self.handle_local_clipboard_msg(&mut peer, _msg).await {
-                                self.push_clip_bulk(bulk_msg);
+                                self.clip_bulk_queue.push(bulk_msg);
                             }
                         }
                         _ = tokio::task::yield_now(), if !self.clip_bulk_queue.is_empty() => {
                             // Bulk responses yield to UI messages unless the queue head has
                             // waited CLIP_BULK_MAX_DELAY, so a busy UI channel cannot stall
                             // the transfer until the peer's response timeout fires.
-                            let starving = self
-                                .clip_bulk_since
-                                .map(|t| t.elapsed() >= crate::common::CLIP_BULK_MAX_DELAY)
-                                .unwrap_or(false);
+                            let starving = self.clip_bulk_queue.is_starving();
                             let mut served_ui = false;
                             if !starving {
                                 if let Ok(d) = self.receiver.try_recv() {
@@ -359,9 +354,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             if !served_ui {
                                 if let Some(msg) = self.clip_bulk_queue.pop_front() {
                                     allow_err!(peer.send(&msg).await);
-                                }
-                                if self.clip_bulk_queue.is_empty() {
-                                    self.clip_bulk_since = None;
                                 }
                             }
                         }
@@ -578,6 +570,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         let is_bulk = matches!(
                             &clip,
                             clipboard::ClipboardFile::FileContentsResponse { .. }
+                                | clipboard::ClipboardFile::StreamBlock { .. }
                         );
                         let msg = crate::clipboard_file::clip_2_msg(clip);
                         if is_bulk {
@@ -592,14 +585,6 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         None
-    }
-
-    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-    fn push_clip_bulk(&mut self, msg: Message) {
-        if self.clip_bulk_queue.is_empty() {
-            self.clip_bulk_since = Some(Instant::now());
-        }
-        self.clip_bulk_queue.push_back(msg);
     }
 
     fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
@@ -2969,11 +2954,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     if matches!(
                         msg.union,
                         Some(message::Union::Cliprdr(base::message_proto::Cliprdr {
-                            union: Some(base::message_proto::cliprdr::Union::FileContentsResponse(_)),
+                            union: Some(
+                                base::message_proto::cliprdr::Union::FileContentsResponse(_)
+                                    | base::message_proto::cliprdr::Union::StreamBlock(_)
+                            ),
                             ..
                         }))
                     ) {
-                        self.push_clip_bulk(msg);
+                        self.clip_bulk_queue.push(msg);
                     } else {
                         allow_err!(_peer.send(&msg).await);
                     }

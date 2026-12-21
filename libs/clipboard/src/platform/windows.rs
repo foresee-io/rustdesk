@@ -522,8 +522,27 @@ extern "C" {
     pub(crate) fn init_cliprdr(context: *mut CliprdrClientContext) -> BOOL;
     pub(crate) fn uninit_cliprdr(context: *mut CliprdrClientContext) -> BOOL;
     pub(crate) fn empty_cliprdr(context: *mut CliprdrClientContext, connID: UINT32) -> BOOL;
+    pub(crate) fn wf_cliprdr_resolve_file_for_stream(
+        context: *mut CliprdrClientContext,
+        connID: UINT32,
+        haveClipDataId: BOOL,
+        clipDataId: UINT32,
+        listIndex: ULONG,
+        pathBuf: *mut WCHAR,
+        pathBufCap: size_t,
+        outSize: *mut UINT64,
+        outMtime: *mut FILETIME,
+        outIsRetired: *mut BOOL,
+        emitAudit: BOOL,
+    ) -> ::std::os::raw::c_int;
     #[cfg(test)]
     fn wf_cliprdr_file_descriptor_name_valid(name: *const WCHAR) -> BOOL;
+}
+
+#[repr(C)]
+pub struct FILETIME {
+    pub dwLowDateTime: DWORD,
+    pub dwHighDateTime: DWORD,
 }
 
 #[no_mangle]
@@ -533,6 +552,106 @@ pub extern "C" fn wf_cliprdr_is_fast_path_conn(conn_id: UINT32) -> BOOL {
     } else {
         FALSE
     }
+}
+
+/// FFI entry point called from `CliprdrStream_Read` on fast-path connections.
+/// Returns: 0 = OK, 1 = Stopped, 2 = Timeout, -1 = Error.
+#[no_mangle]
+pub extern "C" fn wf_cliprdr_rx_read(
+    conn_id: UINT32,
+    clip_data_id: UINT32,
+    list_index: ULONG,
+    offset: UINT64,
+    file_size: UINT64,
+    pv: *mut BYTE,
+    cb: ULONG,
+    timeout_ms: UINT32,
+    is_stopped: *const BOOL,
+    pcb_read: *mut ULONG,
+) -> ::std::os::raw::c_int {
+    if pv.is_null() || pcb_read.is_null() {
+        return -1;
+    }
+    let dst = unsafe { std::slice::from_raw_parts_mut(pv, cb as usize) };
+    let cid = conn_id as i32;
+    let res = crate::stream_rx::global().read(
+        cid,
+        clip_data_id as i32,
+        list_index,
+        offset,
+        file_size,
+        dst,
+        std::time::Duration::from_millis(timeout_ms as u64),
+        &|| {
+            if is_stopped.is_null() {
+                false
+            } else {
+                unsafe { std::ptr::read_volatile(is_stopped) == TRUE }
+            }
+        },
+        &|msg| crate::send_data(cid, msg),
+    );
+    match res {
+        Ok(n) => {
+            unsafe { *pcb_read = n as ULONG };
+            0
+        }
+        Err(crate::stream_rx::RxError::Stopped) => {
+            unsafe { *pcb_read = 0 };
+            1
+        }
+        Err(crate::stream_rx::RxError::Timeout) => {
+            unsafe { *pcb_read = 0 };
+            2
+        }
+        Err(crate::stream_rx::RxError::Failed) => {
+            unsafe { *pcb_read = 0 };
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wf_cliprdr_rx_reset_all() {
+    crate::stream_rx::reset_all();
+}
+
+struct WindowsFileListResolver;
+
+impl crate::stream_tx::ClipFileListResolver for WindowsFileListResolver {
+    fn resolve(
+        &self,
+        conn_id: i32,
+        have_clip_data_id: bool,
+        clip_data_id: i32,
+        list_index: u32,
+        emit_audit: bool,
+    ) -> crate::stream_tx::ResolvedStreamFile {
+        let mut resolved = crate::stream_tx::ResolvedStreamFile::MustFallbackPull;
+        let _ = crate::ContextSend::proc(|ctx| {
+            resolved = ctx.resolve_stream_file(
+                conn_id,
+                have_clip_data_id,
+                clip_data_id,
+                list_index,
+                emit_audit,
+            );
+            Ok(())
+        });
+        resolved
+    }
+}
+
+fn filetime_to_system_time(ft: FILETIME) -> Option<std::time::SystemTime> {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    if ticks == 0 {
+        return None;
+    }
+    const WINDOWS_TICK_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let unix_100ns = ticks.checked_sub(WINDOWS_TICK_EPOCH_DIFF_100NS)?;
+    let secs = unix_100ns / 10_000_000;
+    let nanos = (unix_100ns % 10_000_000) * 100;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos as u32))
 }
 
 unsafe impl Send for CliprdrClientContext {}
@@ -627,6 +746,70 @@ impl CliprdrServiceContext for CliprdrClientContext {
     }
 
     fn cancel(&mut self) {}
+
+    fn resolve_stream_file(
+        &mut self,
+        conn_id: i32,
+        have_clip_data_id: bool,
+        clip_data_id: i32,
+        list_index: u32,
+        emit_audit: bool,
+    ) -> crate::stream_tx::ResolvedStreamFile {
+        let mut path_buf = vec![0u16; 32768];
+        let mut size: UINT64 = 0;
+        let mut mtime = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut is_retired: BOOL = FALSE;
+        let rc = unsafe {
+            wf_cliprdr_resolve_file_for_stream(
+                self,
+                conn_id as UINT32,
+                if have_clip_data_id { TRUE } else { FALSE },
+                clip_data_id as UINT32,
+                list_index as ULONG,
+                path_buf.as_mut_ptr(),
+                path_buf.len() as size_t,
+                &mut size,
+                &mut mtime,
+                &mut is_retired,
+                if emit_audit { TRUE } else { FALSE },
+            )
+        };
+        match rc {
+            0 => {
+                use std::ffi::OsString;
+                use std::os::windows::ffi::OsStringExt;
+                let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                let path = std::path::PathBuf::from(OsString::from_wide(&path_buf[..len]));
+                let name_for_ext = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let retired_mtime = if is_retired == TRUE {
+                    filetime_to_system_time(mtime)
+                } else {
+                    None
+                };
+                crate::stream_tx::ResolvedStreamFile::Disk {
+                    path,
+                    name_for_ext,
+                    expected_size: size,
+                    retired_mtime,
+                    audit_files: None, // HandleClipboardFiles already emitted via C callback
+                }
+            }
+            1 => crate::stream_tx::ResolvedStreamFile::Directory,
+            2 => crate::stream_tx::ResolvedStreamFile::MustFallbackPull,
+            3 => crate::stream_tx::ResolvedStreamFile::EndOfList,
+            _ => crate::stream_tx::ResolvedStreamFile::Error(format!(
+                "resolve file failed for conn {} index {}",
+                conn_id, list_index
+            )),
+        }
+    }
 }
 
 fn ret_to_result(ret: u32) -> Result<(), CliprdrError> {
@@ -752,6 +935,14 @@ pub fn server_clip_file(
             stream_id,
             requested_data,
         } => {
+            if crate::stream_rx::global().on_file_contents_response(
+                conn_id,
+                msg_flags,
+                stream_id,
+                requested_data.clone(),
+            ) {
+                return ERROR_SUCCESS;
+            }
             log::debug!("server_file_contents_response called");
             ret = server_file_contents_response(
                 context,
@@ -778,6 +969,78 @@ pub fn server_clip_file(
         }
         ClipboardFile::Files { .. } => {
             // unreachable
+        }
+        ClipboardFile::StreamStart {
+            stream_id,
+            list_index,
+            offset,
+            have_clip_data_id,
+            clip_data_id,
+            initial_credits,
+            block_size,
+        } => {
+            crate::stream_tx::global().start_stream(
+                conn_id,
+                crate::stream_tx::StreamStartReq {
+                    stream_id,
+                    list_index,
+                    offset,
+                    have_clip_data_id,
+                    clip_data_id,
+                    initial_credits,
+                    block_size,
+                },
+                std::sync::Arc::new(WindowsFileListResolver),
+                move |out| crate::send_data(conn_id, out),
+            );
+            ret = ERROR_SUCCESS;
+        }
+        ClipboardFile::StreamCredit {
+            stream_id,
+            add_bytes,
+            block_size,
+        } => {
+            crate::stream_tx::global().on_credit(conn_id, stream_id, add_bytes, block_size);
+            ret = ERROR_SUCCESS;
+        }
+        ClipboardFile::StreamCancel { stream_id } => {
+            crate::stream_tx::global().on_cancel(conn_id, stream_id);
+            ret = ERROR_SUCCESS;
+        }
+        ClipboardFile::StreamBlock {
+            stream_id,
+            list_index,
+            offset,
+            raw_len,
+            data,
+            compressed,
+            ..
+        } => {
+            crate::stream_rx::global().on_stream_block(
+                conn_id,
+                stream_id,
+                list_index,
+                offset,
+                raw_len,
+                data,
+                compressed,
+            );
+            ret = ERROR_SUCCESS;
+        }
+        ClipboardFile::StreamDone {
+            stream_id,
+            list_index,
+            error,
+            fallback_pull,
+        } => {
+            crate::stream_rx::global().on_stream_done(
+                conn_id,
+                stream_id,
+                list_index,
+                error,
+                fallback_pull,
+            );
+            ret = ERROR_SUCCESS;
         }
     }
     ret

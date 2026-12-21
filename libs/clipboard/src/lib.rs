@@ -24,6 +24,10 @@ use thiserror::Error;
 pub mod context_send;
 pub mod pipe_ctrl;
 pub mod platform;
+#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+pub mod stream_rx;
+#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+pub mod stream_tx;
 #[cfg(any(
     target_os = "windows",
     all(target_os = "macos", feature = "unix-file-copy-paste")
@@ -67,6 +71,18 @@ pub trait CliprdrServiceContext: Send + Sync {
     fn get_progress_percent(&self) -> Option<ProgressPercent>;
     /// cancel the paste task.
     fn cancel(&mut self);
+    /// resolve a file entry for the shared push-stream sender.
+    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+    fn resolve_stream_file(
+        &mut self,
+        _conn_id: i32,
+        _have_clip_data_id: bool,
+        _clip_data_id: i32,
+        _list_index: u32,
+        _emit_audit: bool,
+    ) -> stream_tx::ResolvedStreamFile {
+        stream_tx::ResolvedStreamFile::MustFallbackPull
+    }
 }
 
 #[derive(Error, Debug)]
@@ -135,6 +151,38 @@ pub enum ClipboardFile {
     TryEmpty,
     Files {
         files: Vec<(String, u64)>,
+    },
+    StreamStart {
+        stream_id: u32,
+        list_index: u32,
+        offset: u64,
+        have_clip_data_id: bool,
+        clip_data_id: i32,
+        initial_credits: u32,
+        block_size: u32,
+    },
+    StreamCredit {
+        stream_id: u32,
+        add_bytes: u32,
+        block_size: u32,
+    },
+    StreamCancel {
+        stream_id: u32,
+    },
+    StreamBlock {
+        stream_id: u32,
+        list_index: u32,
+        offset: u64,
+        raw_len: u32,
+        data: Vec<u8>,
+        compressed: bool,
+        blk_id: u32,
+    },
+    StreamDone {
+        stream_id: u32,
+        list_index: u32,
+        error: String,
+        fallback_pull: bool,
     },
 }
 
@@ -231,6 +279,11 @@ pub fn get_rx_cliprdr_server(conn_id: i32) -> Arc<TokioMutex<UnboundedReceiver<C
 }
 
 pub fn remove_channel_by_conn_id(conn_id: i32) {
+    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+    {
+        stream_tx::cancel_conn(conn_id);
+        stream_rx::cancel_conn(conn_id);
+    }
     let mut lock = VEC_MSG_CHANNEL.write().unwrap();
     if let Some(index) = lock.iter().position(|x| x.conn_id == conn_id) {
         lock.remove(index);

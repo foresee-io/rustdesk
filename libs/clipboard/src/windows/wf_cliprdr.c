@@ -60,37 +60,12 @@
 /* Largest range served in one request, here and by the unix file server (MAX_RANGE_READ in
  * serv_files.rs). Larger IStream reads are split into requests of this size. */
 #define WF_CLIPRDR_MAX_RANGE_READ (16u * 1024u * 1024u)
-/* Fast-path pipelined read-ahead parameters (for peers >= MIN_VER_CLIPRDR_FAST_PATH).
- * Cross-language mirror of libs/clipboard/src/pipe_ctrl.rs (used by the unix
- * implementations); keep both in sync. Validated in netbench:
- * - Adaptive chunk size: 256 KiB (slow link/startup) -> 1 MiB (fast link).
- * - Adaptive window: 1..24 in flight, bounded by <= 8 MiB in flight bytes, 32 ring slots.
- * - Microsecond QPC RTT with 40 ms queue delay target (< VideoQoS 50 ms ideal ceiling). */
-#define WF_CLIPRDR_PIPE_MIN_CHUNK_SIZE (256u * 1024u)
-#define WF_CLIPRDR_PIPE_MAX_CHUNK_SIZE (1024u * 1024u)
-#define WF_CLIPRDR_PIPE_MIN_WINDOW 1u
-#define WF_CLIPRDR_PIPE_INIT_WINDOW 4u
-#define WF_CLIPRDR_PIPE_MAX_WINDOW 24u
-#define WF_CLIPRDR_PIPE_MAX_SLOTS 32u
-#define WF_CLIPRDR_PIPE_MAX_IN_FLIGHT_BYTES (8ull * 1024ull * 1024ull)
-#define WF_CLIPRDR_PIPE_TARGET_QUEUE_US 40000ull
-#define WF_CLIPRDR_PIPE_GROW_QUEUE_US 15000ull
-
-/* Initialized once in wf_cliprdr_init; stays 0 (GetTickCount64 fallback) if QPC is unavailable. */
-static LARGE_INTEGER g_pipe_qpc_freq = { 0 };
-
-static ULONGLONG wf_cliprdr_now_us(void)
-{
-	LARGE_INTEGER counter;
-	if (g_pipe_qpc_freq.QuadPart == 0)
-		return GetTickCount64() * 1000ull;
-	QueryPerformanceCounter(&counter);
-	return (ULONGLONG)((counter.QuadPart / g_pipe_qpc_freq.QuadPart) * 1000000ull +
-					   ((counter.QuadPart % g_pipe_qpc_freq.QuadPart) * 1000000ull) /
-						   g_pipe_qpc_freq.QuadPart);
-}
 
 extern BOOL wf_cliprdr_is_fast_path_conn(UINT32 connID);
+extern int wf_cliprdr_rx_read(UINT32 connID, UINT32 clipDataId, ULONG listIndex, UINT64 offset,
+							  UINT64 fileSize, BYTE *pv, ULONG cb, UINT32 timeoutMs,
+							  volatile BOOL *isStopped, ULONG *pcbRead);
+extern void wf_cliprdr_rx_reset_all(void);
 static const WCHAR WF_CLIPRDR_SUPERSCRIPT_DIGITS[] = L"\x00B9\x00B2\x00B3";
 static const WCHAR WF_CLIPRDR_INVALID_FILE_NAME_CHARS[] = L"<>:\"|?*";
 
@@ -445,21 +420,6 @@ struct wf_served_file_list
 };
 typedef struct wf_served_file_list wfServedFileList;
 
-struct wf_pipe_slot
-{
-	BOOL occupied;
-	BOOL completed;
-	BOOL ok;
-	UINT32 conn_id;
-	UINT32 stream_id;
-	UINT64 offset;
-	ULONG requested;
-	ULONG received;
-	BYTE *data;
-	ULONGLONG sent_at_us;
-};
-typedef struct wf_pipe_slot wfPipeSlot;
-
 struct wf_clipboard
 {
 	// wfContext* wfc;
@@ -514,32 +474,8 @@ struct wf_clipboard
 	DWORD file_list_seq;   // clipboard sequence number the file list was read at
 	UINT32 file_list_id;   // wf_cliprdr_file_list_id() of the file list, 0 while none is valid
 	int file_list_is_stream; // -1 unknown, 0 disk files, 1 OLE stream
-	HANDLE cached_read_handle;
-	WCHAR *cached_read_path;
-	UINT64 cached_read_offset;
 	wfServedFileList served_file_lists[WF_CLIPRDR_SERVED_FILE_LISTS];
 	UINT64 served_file_list_seq;
-
-	/* Pipelined read-ahead state for fast-path peers. */
-	CRITICAL_SECTION pipe_lock;
-	CONDITION_VARIABLE pipe_cv;
-	BOOL pipe_lock_init;
-	wfPipeSlot pipe_slots[WF_CLIPRDR_PIPE_MAX_SLOTS];
-	UINT32 pipe_head;
-	UINT32 pipe_tail;
-	UINT32 pipe_count;
-	UINT32 pipe_in_flight;
-	UINT64 pipe_in_flight_bytes;
-	UINT32 pipe_window;
-	ULONG pipe_chunk_size;
-	ULONGLONG pipe_min_rtt_us;
-	UINT64 pipe_consume_pos;
-	BOOL pipe_active;
-	UINT32 pipe_conn_id;
-	UINT32 pipe_clip_data_id;
-	ULONG pipe_list_index;
-	UINT64 pipe_file_size;
-	UINT64 pipe_next_req_offset;
 
 	BOOL legacyApi;
 	HMODULE hUser32;
@@ -581,9 +517,6 @@ static void CliprdrEnumFORMATETC_Delete(CliprdrEnumFORMATETC *instance);
 
 static void CliprdrStream_Delete(CliprdrStream *instance);
 static HRESULT wf_cliprdr_stream_read_split(IStream *This, BYTE *pv, ULONG cb, ULONG *pcbRead);
-static HRESULT wf_cliprdr_stream_read_pipelined(IStream *This, BYTE *pv, ULONG cb, ULONG *pcbRead);
-static void wf_pipe_reset(wfClipboard *clipboard);
-static void wf_cliprdr_close_cached_read_file(wfClipboard *clipboard);
 
 static BOOL try_open_clipboard(HWND hwnd)
 {
@@ -671,7 +604,39 @@ static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULO
 		return S_FALSE;
 
 	if (wf_cliprdr_is_fast_path_conn(instance->m_connID) && instance->m_lSize.QuadPart > 0)
-		return wf_cliprdr_stream_read_pipelined(This, (BYTE *)pv, cb, pcbRead);
+	{
+		ULONG n_read = 0;
+		UINT32 timeout_ms = clipboard->context->ResponseWaitTimeoutSecs * 1000u;
+		int rx_rc;
+		if (clipboard->context)
+			clipboard->context->IsStopped = FALSE;
+		rx_rc = wf_cliprdr_rx_read(instance->m_connID, instance->m_clipDataId, instance->m_lIndex,
+								   (UINT64)instance->m_lOffset.QuadPart,
+								   (UINT64)instance->m_lSize.QuadPart, (BYTE *)pv, cb, timeout_ms,
+								   &clipboard->context->IsStopped, &n_read);
+		*pcbRead = n_read;
+		if (rx_rc == 1)
+		{
+			wf_do_empty_cliprdr(clipboard, 0);
+			return E_FAIL;
+		}
+		if (rx_rc == 2)
+		{
+			if (clipboard->context && clipboard->context->NotifyClipboardMsg)
+			{
+				NOTIFICATION_MESSAGE msg;
+				msg.type = 2;
+				msg.msg = "clipboard_wait_response_timeout_tip";
+				msg.details = NULL;
+				clipboard->context->NotifyClipboardMsg(instance->m_connID, &msg);
+			}
+			return E_FAIL;
+		}
+		if (rx_rc != 0)
+			return E_FAIL;
+		instance->m_lOffset.QuadPart += n_read;
+		return n_read < cb ? S_FALSE : S_OK;
+	}
 
 	if (cb > WF_CLIPRDR_MAX_RANGE_READ)
 		return wf_cliprdr_stream_read_split(This, (BYTE *)pv, cb, pcbRead);
@@ -732,253 +697,6 @@ static HRESULT wf_cliprdr_stream_read_split(IStream *This, BYTE *pv, ULONG cb, U
 		hr = CliprdrStream_Read(This, pv + total, chunk, &n);
 		total += n;
 	}
-	*pcbRead = total;
-	if (FAILED(hr))
-		return hr;
-	return total < cb ? S_FALSE : S_OK;
-}
-
-static void wf_pipe_clear_slots_locked(wfClipboard *clipboard)
-{
-	UINT32 i;
-	for (i = 0; i < WF_CLIPRDR_PIPE_MAX_SLOTS; i++)
-	{
-		if (clipboard->pipe_slots[i].data)
-		{
-			free(clipboard->pipe_slots[i].data);
-			clipboard->pipe_slots[i].data = NULL;
-		}
-		ZeroMemory(&clipboard->pipe_slots[i], sizeof(wfPipeSlot));
-	}
-	clipboard->pipe_head = 0;
-	clipboard->pipe_tail = 0;
-	clipboard->pipe_count = 0;
-	clipboard->pipe_in_flight = 0;
-	clipboard->pipe_in_flight_bytes = 0;
-	clipboard->pipe_consume_pos = 0;
-	clipboard->pipe_active = FALSE;
-}
-
-static void wf_pipe_reset(wfClipboard *clipboard)
-{
-	if (!clipboard || !clipboard->pipe_lock_init)
-		return;
-	EnterCriticalSection(&clipboard->pipe_lock);
-	wf_pipe_clear_slots_locked(clipboard);
-	LeaveCriticalSection(&clipboard->pipe_lock);
-}
-
-static void wf_pipe_fill_locked(wfClipboard *clipboard)
-{
-	while (clipboard->pipe_active &&
-		   clipboard->pipe_in_flight < clipboard->pipe_window &&
-		   clipboard->pipe_in_flight_bytes < WF_CLIPRDR_PIPE_MAX_IN_FLIGHT_BYTES &&
-		   clipboard->pipe_count < WF_CLIPRDR_PIPE_MAX_SLOTS &&
-		   clipboard->pipe_next_req_offset < clipboard->pipe_file_size)
-	{
-		UINT64 remaining = clipboard->pipe_file_size - clipboard->pipe_next_req_offset;
-		ULONG cur_chunk = clipboard->pipe_chunk_size;
-		ULONG chunk;
-		UINT32 slot_idx = clipboard->pipe_tail;
-		wfPipeSlot *slot = &clipboard->pipe_slots[slot_idx];
-		UINT32 stream_id = (UINT32)InterlockedIncrement(&clipboard->req_f_stream_id_seq);
-		UINT32 conn_id = clipboard->pipe_conn_id;
-		UINT32 clip_data_id = clipboard->pipe_clip_data_id;
-		ULONG list_index = clipboard->pipe_list_index;
-		UINT64 offset = clipboard->pipe_next_req_offset;
-		UINT rc;
-
-		if (cur_chunk < WF_CLIPRDR_PIPE_MIN_CHUNK_SIZE || cur_chunk > WF_CLIPRDR_PIPE_MAX_CHUNK_SIZE)
-			cur_chunk = WF_CLIPRDR_PIPE_MIN_CHUNK_SIZE;
-		chunk = remaining < (UINT64)cur_chunk ? (ULONG)remaining : cur_chunk;
-
-		if (stream_id == 0)
-			stream_id = (UINT32)InterlockedIncrement(&clipboard->req_f_stream_id_seq);
-
-		ZeroMemory(slot, sizeof(wfPipeSlot));
-		slot->occupied = TRUE;
-		slot->completed = FALSE;
-		slot->ok = FALSE;
-		slot->conn_id = conn_id;
-		slot->stream_id = stream_id;
-		slot->offset = offset;
-		slot->requested = chunk;
-		slot->received = 0;
-		slot->data = NULL;
-		slot->sent_at_us = wf_cliprdr_now_us();
-
-		clipboard->pipe_tail = (clipboard->pipe_tail + 1) % WF_CLIPRDR_PIPE_MAX_SLOTS;
-		clipboard->pipe_count++;
-		clipboard->pipe_in_flight++;
-		clipboard->pipe_in_flight_bytes += chunk;
-		clipboard->pipe_next_req_offset += chunk;
-
-		LeaveCriticalSection(&clipboard->pipe_lock);
-		{
-			CLIPRDR_FILE_CONTENTS_REQUEST req = { 0 };
-			req.connID = conn_id;
-			req.streamId = stream_id;
-			req.listIndex = list_index;
-			req.dwFlags = FILECONTENTS_RANGE;
-			req.nPositionLow = (DWORD)(offset & 0xFFFFFFFFull);
-			req.nPositionHigh = (DWORD)(offset >> 32);
-			req.cbRequested = chunk;
-			req.haveClipDataId = TRUE;
-			req.clipDataId = clip_data_id;
-			req.msgFlags = 0;
-			if (clipboard->context && clipboard->context->ClientFileContentsRequest)
-				rc = clipboard->context->ClientFileContentsRequest(clipboard->context, &req);
-			else
-				rc = ERROR_INTERNAL_ERROR;
-		}
-		EnterCriticalSection(&clipboard->pipe_lock);
-
-		if (rc != CHANNEL_RC_OK)
-		{
-			/* If the pipeline was reset while sending, leave it alone. */
-			if (slot->occupied && slot->stream_id == stream_id && !slot->completed)
-			{
-				slot->completed = TRUE;
-				slot->ok = FALSE;
-				if (clipboard->pipe_in_flight > 0)
-					clipboard->pipe_in_flight--;
-				if (clipboard->pipe_in_flight_bytes >= chunk)
-					clipboard->pipe_in_flight_bytes -= chunk;
-				else
-					clipboard->pipe_in_flight_bytes = 0;
-			}
-			break;
-		}
-	}
-}
-
-static HRESULT wf_cliprdr_stream_read_pipelined(IStream *This, BYTE *pv, ULONG cb, ULONG *pcbRead)
-{
-	CliprdrStream *instance = (CliprdrStream *)This;
-	wfClipboard *clipboard = (wfClipboard *)instance->m_pData;
-	ULONG total = 0;
-	DWORD timeout_ms;
-	ULONGLONG wait_start_ms;
-	HRESULT hr = S_OK;
-
-	if (!clipboard || !clipboard->pipe_lock_init)
-		return E_UNEXPECTED;
-
-	/* Same unconditional dereference as the pre-existing wait_response_event:
-	 * context is assigned in wf_cliprdr_init before any stream can be read. */
-	timeout_ms = clipboard->context->ResponseWaitTimeoutSecs * 1000u;
-
-	EnterCriticalSection(&clipboard->pipe_lock);
-
-	if (!clipboard->pipe_active ||
-		clipboard->pipe_conn_id != instance->m_connID ||
-		clipboard->pipe_clip_data_id != instance->m_clipDataId ||
-		clipboard->pipe_list_index != instance->m_lIndex ||
-		clipboard->pipe_file_size != instance->m_lSize.QuadPart ||
-		clipboard->pipe_consume_pos != instance->m_lOffset.QuadPart)
-	{
-		wf_pipe_clear_slots_locked(clipboard);
-		clipboard->pipe_active = TRUE;
-		clipboard->pipe_conn_id = instance->m_connID;
-		clipboard->pipe_clip_data_id = instance->m_clipDataId;
-		clipboard->pipe_list_index = instance->m_lIndex;
-		clipboard->pipe_file_size = instance->m_lSize.QuadPart;
-		clipboard->pipe_next_req_offset = instance->m_lOffset.QuadPart;
-		clipboard->pipe_consume_pos = instance->m_lOffset.QuadPart;
-		clipboard->pipe_window = WF_CLIPRDR_PIPE_INIT_WINDOW;
-		clipboard->pipe_chunk_size = WF_CLIPRDR_PIPE_MIN_CHUNK_SIZE;
-		clipboard->pipe_min_rtt_us = UINT64_MAX;
-	}
-
-	if (clipboard->context)
-		clipboard->context->IsStopped = FALSE;
-
-	wf_pipe_fill_locked(clipboard);
-
-	while (total < cb)
-	{
-		if (clipboard->pipe_count == 0)
-		{
-			if (clipboard->pipe_next_req_offset >= clipboard->pipe_file_size)
-				break;
-			wf_pipe_fill_locked(clipboard);
-			if (clipboard->pipe_count == 0)
-				break;
-		}
-
-		wfPipeSlot *head = &clipboard->pipe_slots[clipboard->pipe_head];
-		wait_start_ms = GetTickCount64();
-		while (!head->completed)
-		{
-			if (clipboard->context && clipboard->context->IsStopped == TRUE)
-			{
-				wf_pipe_clear_slots_locked(clipboard);
-				LeaveCriticalSection(&clipboard->pipe_lock);
-				wf_do_empty_cliprdr(clipboard, 0);
-				*pcbRead = total;
-				return E_FAIL;
-			}
-			if (GetTickCount64() - wait_start_ms >= timeout_ms)
-			{
-				UINT32 conn_id = instance->m_connID;
-				wf_pipe_clear_slots_locked(clipboard);
-				LeaveCriticalSection(&clipboard->pipe_lock);
-				if (clipboard->context && clipboard->context->NotifyClipboardMsg)
-				{
-					NOTIFICATION_MESSAGE msg;
-					msg.type = 2;
-					msg.msg = "clipboard_wait_response_timeout_tip";
-					msg.details = NULL;
-					clipboard->context->NotifyClipboardMsg(conn_id, &msg);
-				}
-				*pcbRead = total;
-				return E_FAIL;
-			}
-			SleepConditionVariableCS(&clipboard->pipe_cv, &clipboard->pipe_lock, 50);
-			head = &clipboard->pipe_slots[clipboard->pipe_head];
-		}
-
-		if (!head->ok)
-		{
-			wf_pipe_clear_slots_locked(clipboard);
-			hr = E_FAIL;
-			break;
-		}
-
-		{
-			ULONG slot_consumed = (ULONG)(clipboard->pipe_consume_pos - head->offset);
-			ULONG avail = head->received > slot_consumed ? head->received - slot_consumed : 0;
-			ULONG need = cb - total;
-			ULONG to_copy = avail < need ? avail : need;
-
-			if (to_copy > 0 && head->data)
-			{
-				CopyMemory(pv + total, head->data + slot_consumed, to_copy);
-				total += to_copy;
-				clipboard->pipe_consume_pos += to_copy;
-				instance->m_lOffset.QuadPart += to_copy;
-			}
-
-			if (slot_consumed + to_copy >= head->received)
-			{
-				BOOL short_read = head->received < head->requested;
-				if (head->data)
-				{
-					free(head->data);
-					head->data = NULL;
-				}
-				ZeroMemory(head, sizeof(wfPipeSlot));
-				clipboard->pipe_head = (clipboard->pipe_head + 1) % WF_CLIPRDR_PIPE_MAX_SLOTS;
-				clipboard->pipe_count--;
-				wf_pipe_fill_locked(clipboard);
-				if (short_read)
-					break;
-			}
-		}
-	}
-
-	LeaveCriticalSection(&clipboard->pipe_lock);
-
 	*pcbRead = total;
 	if (FAILED(hr))
 		return hr;
@@ -1232,19 +950,6 @@ void CliprdrStream_Delete(CliprdrStream *instance)
 {
 	if (instance)
 	{
-		wfClipboard *clipboard = (wfClipboard *)instance->m_pData;
-		if (clipboard && clipboard->pipe_lock_init)
-		{
-			EnterCriticalSection(&clipboard->pipe_lock);
-			if (clipboard->pipe_active &&
-				clipboard->pipe_conn_id == instance->m_connID &&
-				clipboard->pipe_clip_data_id == instance->m_clipDataId &&
-				clipboard->pipe_list_index == instance->m_lIndex)
-			{
-				wf_pipe_clear_slots_locked(clipboard);
-			}
-			LeaveCriticalSection(&clipboard->pipe_lock);
-		}
 		free(instance->iStream.lpVtbl);
 		instance->iStream.lpVtbl = NULL;
 		free(instance);
@@ -2815,121 +2520,51 @@ static void clear_file_array(wfClipboard *clipboard)
 	clipboard->nFiles = 0;
 	clipboard->first_file_index = (size_t)-1;
 	clipboard->file_list_is_stream = -1;
-	wf_cliprdr_close_cached_read_file(clipboard);
 }
 
-static void wf_cliprdr_close_cached_read_file(wfClipboard *clipboard)
+static BOOL wf_cliprdr_get_file_contents(WCHAR *file_name, BYTE *buffer, LONG positionLow,
+										 LONG positionHigh, DWORD nRequested, DWORD *puSize)
 {
-	if (!clipboard)
-		return;
-	if (clipboard->cached_read_handle && clipboard->cached_read_handle != INVALID_HANDLE_VALUE)
-	{
-		CloseHandle(clipboard->cached_read_handle);
-		clipboard->cached_read_handle = NULL;
-	}
-	if (clipboard->cached_read_path)
-	{
-		free(clipboard->cached_read_path);
-		clipboard->cached_read_path = NULL;
-	}
-	clipboard->cached_read_offset = 0;
-}
-
-static BOOL wf_cliprdr_read_file_cached(wfClipboard *clipboard, const WCHAR *file_name,
-										BYTE *buffer, UINT64 offset, DWORD nRequested,
-										DWORD *puSize)
-{
-	HANDLE hFile = INVALID_HANDLE_VALUE;
-	DWORD nGet = 0;
-	BOOL reused = FALSE;
+	BOOL res = FALSE;
+	HANDLE hFile = NULL;
+	DWORD nGet, rc;
 
 	if (!file_name || !buffer || !puSize)
+	{
+		printf("get file contents Invalid Arguments.\n");
+		return FALSE;
+	}
+
+	hFile = CreateFileW(file_name, GENERIC_READ,
+						FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+						FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
+	if (hFile == INVALID_HANDLE_VALUE)
 		return FALSE;
 
-	if (clipboard && clipboard->cached_read_handle &&
-		clipboard->cached_read_handle != INVALID_HANDLE_VALUE &&
-		clipboard->cached_read_path &&
-		wcscmp(clipboard->cached_read_path, file_name) == 0)
-	{
-		hFile = clipboard->cached_read_handle;
-		reused = TRUE;
-	}
-	else
-	{
-		if (clipboard)
-			wf_cliprdr_close_cached_read_file(clipboard);
-		/* Wider sharing than the old per-request open: files held open by other
-		 * applications stay servable while they are copied out. */
-		hFile = CreateFileW(file_name, GENERIC_READ,
-							FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-							OPEN_EXISTING,
-							FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN |
-								FILE_FLAG_BACKUP_SEMANTICS,
-							NULL);
-		if (hFile == INVALID_HANDLE_VALUE)
-			return FALSE;
-		if (clipboard)
-		{
-			size_t len = wcslen(file_name);
-			WCHAR *dup = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
-			if (dup)
-			{
-				CopyMemory(dup, file_name, (len + 1) * sizeof(WCHAR));
-				clipboard->cached_read_handle = hFile;
-				clipboard->cached_read_path = dup;
-				clipboard->cached_read_offset = 0;
-				reused = TRUE;
-			}
-		}
-	}
+	rc = SetFilePointer(hFile, positionLow, &positionHigh, FILE_BEGIN);
 
-	if (!reused || offset != clipboard->cached_read_offset)
-	{
-		LARGE_INTEGER pos;
-		pos.QuadPart = (LONGLONG)offset;
-		if (!SetFilePointerEx(hFile, pos, NULL, FILE_BEGIN))
-		{
-			if (reused)
-				wf_cliprdr_close_cached_read_file(clipboard);
-			else
-				CloseHandle(hFile);
-			return FALSE;
-		}
-		if (reused)
-			clipboard->cached_read_offset = offset;
-	}
+	if (rc == INVALID_SET_FILE_POINTER)
+		goto error;
 
 	if (!ReadFile(hFile, buffer, nRequested, &nGet, NULL))
 	{
 		DEBUG_CLIPRDR("ReadFile failed with 0x%08lX.", GetLastError());
-		if (reused)
-			wf_cliprdr_close_cached_read_file(clipboard);
-		else
-			CloseHandle(hFile);
-		return FALSE;
+		goto error;
 	}
 
-	if (reused)
+	res = TRUE;
+error:
+	if (hFile)
 	{
-		clipboard->cached_read_offset += nGet;
-		if (nGet < nRequested)
-			wf_cliprdr_close_cached_read_file(clipboard);
-	}
-	else
-	{
-		CloseHandle(hFile);
+		if (!CloseHandle(hFile))
+			res = FALSE;
 	}
 
-	*puSize = nGet;
-	return TRUE;
-}
+	if (res)
+		*puSize = nGet;
 
-static BOOL wf_cliprdr_get_file_contents(wfClipboard *clipboard, WCHAR *file_name, BYTE *buffer,
-										 LONG positionLow, LONG positionHigh, DWORD nRequested,
-										 DWORD *puSize)
-{
-	UINT64 offset = ((UINT64)(DWORD)positionHigh << 32) | (UINT64)(DWORD)positionLow;
-	return wf_cliprdr_read_file_cached(clipboard, file_name, buffer, offset, nRequested, puSize);
+	return res;
 }
 
 static void wf_cliprdr_free_served_file_list(wfServedFileList *list)
@@ -3814,7 +3449,6 @@ wf_cliprdr_server_format_data_request(CliprdrClientContext *context,
 		clipboard->file_list_seq = GetClipboardSequenceNumber();
 		clipboard->file_list_id = 0;
 		clipboard->file_list_is_stream = -1;
-		wf_cliprdr_close_cached_read_file(clipboard);
 		result = OleGetClipboard(&dataObj);
 
 		if (FAILED(result))
@@ -4397,7 +4031,7 @@ wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
 				clipboard->context->HandleClipboardFiles(fileContentsRequest->connID, clipboard->nFiles, clipboard->file_names);
 			}
 			bRet = wf_cliprdr_get_file_contents(
-				clipboard, clipboard->file_names[fileContentsRequest->listIndex], pData,
+				clipboard->file_names[fileContentsRequest->listIndex], pData,
 				fileContentsRequest->nPositionLow, fileContentsRequest->nPositionHigh, cbRequested,
 				&uSize);
 
@@ -4483,103 +4117,6 @@ wf_cliprdr_server_file_contents_response(CliprdrClientContext *context,
 		{
 			rc = ERROR_INTERNAL_ERROR;
 			break;
-		}
-		if (clipboard->pipe_lock_init)
-		{
-			UINT32 i;
-			BOOL matched = FALSE;
-			EnterCriticalSection(&clipboard->pipe_lock);
-			for (i = 0; i < WF_CLIPRDR_PIPE_MAX_SLOTS; i++)
-			{
-				wfPipeSlot *slot = &clipboard->pipe_slots[i];
-				if (slot->occupied && !slot->completed &&
-					slot->conn_id == fileContentsResponse->connID &&
-					slot->stream_id == fileContentsResponse->streamId)
-				{
-					ULONGLONG now_us = wf_cliprdr_now_us();
-					ULONGLONG rtt_us = now_us >= slot->sent_at_us ? now_us - slot->sent_at_us : 0;
-					if (clipboard->pipe_in_flight > 0)
-						clipboard->pipe_in_flight--;
-					if (clipboard->pipe_in_flight_bytes >= slot->requested)
-						clipboard->pipe_in_flight_bytes -= slot->requested;
-					else
-						clipboard->pipe_in_flight_bytes = 0;
-					if (fileContentsResponse->msgFlags == CB_RESPONSE_OK &&
-						fileContentsResponse->cbRequested <= slot->requested &&
-						(fileContentsResponse->cbRequested == 0 ||
-						 fileContentsResponse->requestedData != NULL))
-					{
-						BYTE *buf = (BYTE *)malloc(
-							fileContentsResponse->cbRequested ? fileContentsResponse->cbRequested : 1);
-						if (buf)
-						{
-							if (fileContentsResponse->cbRequested > 0)
-								CopyMemory(buf, fileContentsResponse->requestedData,
-										   fileContentsResponse->cbRequested);
-							slot->data = buf;
-							slot->received = fileContentsResponse->cbRequested;
-							slot->ok = TRUE;
-							rc = CHANNEL_RC_OK;
-
-							/* Adaptive queuing-delay window + chunk size controller (QPC us). */
-							if (rtt_us < clipboard->pipe_min_rtt_us)
-								clipboard->pipe_min_rtt_us = rtt_us;
-							{
-								ULONGLONG queue_delay_us = rtt_us >= clipboard->pipe_min_rtt_us
-															   ? rtt_us - clipboard->pipe_min_rtt_us
-															   : 0;
-								if (queue_delay_us <= WF_CLIPRDR_PIPE_TARGET_QUEUE_US)
-								{
-									if (clipboard->pipe_window < WF_CLIPRDR_PIPE_MAX_WINDOW)
-										clipboard->pipe_window++;
-									if (queue_delay_us <= WF_CLIPRDR_PIPE_GROW_QUEUE_US &&
-										clipboard->pipe_window >= 8u &&
-										clipboard->pipe_chunk_size < WF_CLIPRDR_PIPE_MAX_CHUNK_SIZE)
-									{
-										ULONG next_cs = clipboard->pipe_chunk_size * 2u;
-										if (next_cs > WF_CLIPRDR_PIPE_MAX_CHUNK_SIZE)
-											next_cs = WF_CLIPRDR_PIPE_MAX_CHUNK_SIZE;
-										clipboard->pipe_chunk_size = next_cs;
-									}
-								}
-								else
-								{
-									if (clipboard->pipe_window > WF_CLIPRDR_PIPE_MIN_WINDOW)
-										clipboard->pipe_window--;
-									if (clipboard->pipe_window <= 2u &&
-										clipboard->pipe_chunk_size > WF_CLIPRDR_PIPE_MIN_CHUNK_SIZE)
-									{
-										ULONG next_cs = clipboard->pipe_chunk_size / 2u;
-										if (next_cs < WF_CLIPRDR_PIPE_MIN_CHUNK_SIZE)
-											next_cs = WF_CLIPRDR_PIPE_MIN_CHUNK_SIZE;
-										clipboard->pipe_chunk_size = next_cs;
-									}
-								}
-							}
-						}
-						else
-						{
-							slot->ok = FALSE;
-							rc = ERROR_INTERNAL_ERROR;
-						}
-					}
-					else
-					{
-						slot->ok = FALSE;
-						rc = E_FAIL;
-					}
-					slot->completed = TRUE;
-					matched = TRUE;
-					WakeConditionVariable(&clipboard->pipe_cv);
-					/* Keep the pipeline saturated while Explorer writes the head chunk. */
-					if (slot->ok && clipboard->pipe_active)
-						wf_pipe_fill_locked(clipboard);
-					break;
-				}
-			}
-			LeaveCriticalSection(&clipboard->pipe_lock);
-			if (matched)
-				return rc;
 		}
 		if (fileContentsResponse->connID != clipboard->req_f_conn_id_expected ||
 			fileContentsResponse->streamId != clipboard->req_f_stream_id_expected)
@@ -4722,16 +4259,7 @@ BOOL wf_cliprdr_init(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 	if (!(clipboard->req_fevent = CreateEvent(NULL, TRUE, FALSE, NULL)))
 		goto error;
 	clipboard->req_f_received = FALSE;
-
-	QueryPerformanceFrequency(&g_pipe_qpc_freq);
-	InitializeCriticalSection(&clipboard->pipe_lock);
-	InitializeConditionVariable(&clipboard->pipe_cv);
-	clipboard->pipe_lock_init = TRUE;
-	clipboard->pipe_window = WF_CLIPRDR_PIPE_INIT_WINDOW;
 	clipboard->file_list_is_stream = -1;
-	clipboard->cached_read_handle = NULL;
-	clipboard->cached_read_path = NULL;
-	clipboard->cached_read_offset = 0;
 
 	if (!(clipboard->thread = CreateThread(NULL, 0, cliprdr_thread_func, clipboard, 0, NULL)))
 		goto error;
@@ -4805,16 +4333,7 @@ BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 	if (clipboard->req_fevent)
 		CloseHandle(clipboard->req_fevent);
 
-	if (clipboard->pipe_lock_init)
-	{
-		/* Requires that no CliprdrStream_Read is still blocked on pipe_cv: deleting
-		 * a critical section with waiters is undefined behavior. Normal teardown
-		 * releases the streams (CliprdrStream_Delete) before uninit runs. */
-		wf_pipe_reset(clipboard);
-		DeleteCriticalSection(&clipboard->pipe_lock);
-		clipboard->pipe_lock_init = FALSE;
-	}
-	wf_cliprdr_close_cached_read_file(clipboard);
+	wf_cliprdr_rx_reset_all();
 
 	clear_file_array(clipboard);
 	wf_cliprdr_forget_served_file_lists(clipboard);
@@ -4962,4 +4481,94 @@ static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard_ctx, UINT32 connID)
 		return FALSE;
 	}
 	return wf_empty_clipboard_on_sta(clipboard_ctx, (IDataObject *)instance);
+}
+
+/* Resolve a file entry for the shared Rust push-stream sender (stream_tx.rs).
+ * Return codes:
+ *   0 = Disk file (pathBuf / outSize / outMtime / outIsRetired filled)
+ *   1 = Directory (skip and advance)
+ *   2 = MustFallbackPull (OLE virtual stream)
+ *   3 = EndOfList
+ *  -1 = Error (forbidden or unknown retired list)
+ */
+int wf_cliprdr_resolve_file_for_stream(CliprdrClientContext *context, UINT32 connID,
+									   BOOL haveClipDataId, UINT32 clipDataId, ULONG listIndex,
+									   WCHAR *pathBuf, size_t pathBufCap, UINT64 *outSize,
+									   FILETIME *outMtime, BOOL *outIsRetired, BOOL emitAudit)
+{
+	wfClipboard *cb;
+	const WCHAR *src_path = NULL;
+	const FILEDESCRIPTORW *fd = NULL;
+	BOOL is_retired = FALSE;
+	size_t len;
+
+	if (!context || !context->Custom || !pathBuf || pathBufCap == 0 || !outSize || !outMtime ||
+		!outIsRetired)
+		return -1;
+
+	cb = (wfClipboard *)context->Custom;
+	*outSize = 0;
+	*outMtime = (FILETIME){ 0, 0 };
+	*outIsRetired = FALSE;
+
+	if (is_set_by_instance(cb) || is_file_descriptor_from_remote())
+		return -1;
+
+	if (haveClipDataId && clipDataId != cb->file_list_id)
+	{
+		wfServedFileList *list = NULL;
+		size_t i;
+		for (i = 0; i < WF_CLIPRDR_SERVED_FILE_LISTS; i++)
+		{
+			if (cb->served_file_lists[i].file_names &&
+				cb->served_file_lists[i].id == clipDataId &&
+				wf_cliprdr_served_to(&cb->served_file_lists[i], connID))
+			{
+				list = &cb->served_file_lists[i];
+				break;
+			}
+		}
+		if (!list)
+			return -1;
+		if (listIndex >= list->nFiles)
+			return 3;
+		fd = &((const FILEGROUPDESCRIPTORW *)list->descriptors)->fgd[listIndex];
+		if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			return 1;
+		src_path = list->file_names[listIndex];
+		*outSize = list->file_sizes[listIndex];
+		if (fd->dwFlags & FD_WRITESTIME)
+			*outMtime = fd->ftLastWriteTime;
+		is_retired = TRUE;
+		if (emitAudit && listIndex == (ULONG)list->first_file_index && context->HandleClipboardFiles)
+			context->HandleClipboardFiles(connID, list->nFiles, list->file_names);
+	}
+	else
+	{
+		if (cb->file_list_is_stream == 1)
+			return 2;
+		if (listIndex >= cb->nFiles)
+			return 3;
+		if (!cb->file_names || !cb->file_names[listIndex] || !cb->fileDescriptor ||
+			!cb->fileDescriptor[listIndex])
+			return 2;
+		fd = cb->fileDescriptor[listIndex];
+		if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			return 1;
+		src_path = cb->file_names[listIndex];
+		*outSize = ((UINT64)fd->nFileSizeHigh << 32) | fd->nFileSizeLow;
+		if (fd->dwFlags & FD_WRITESTIME)
+			*outMtime = fd->ftLastWriteTime;
+		if (emitAudit && listIndex == (ULONG)cb->first_file_index && context->HandleClipboardFiles)
+			context->HandleClipboardFiles(connID, cb->nFiles, cb->file_names);
+	}
+
+	if (!src_path)
+		return 2;
+	len = wcslen(src_path);
+	if (len + 1 > pathBufCap)
+		return -1;
+	CopyMemory(pathBuf, src_path, (len + 1) * sizeof(WCHAR));
+	*outIsRetired = is_retired;
+	return 0;
 }

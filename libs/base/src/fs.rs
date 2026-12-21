@@ -494,11 +494,64 @@ fn get_ext(name: &str) -> &str {
     ""
 }
 
+pub const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
+
 #[inline]
-fn is_compressed_file(name: &str) -> bool {
+pub fn is_compressed_file(name: &str) -> bool {
     let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "png", "jpg"];
     let ext = get_ext(name);
     compressed_exts.iter().any(|x| ext.eq_ignore_ascii_case(x))
+}
+
+/// Compress a non-empty payload for a file when its extension is not already compressed
+/// and compression reduces its size. Returns `(payload, compressed)`.
+pub fn encode_block_payload(mut buf: Vec<u8>, file_name: &str) -> (Vec<u8>, bool) {
+    if !buf.is_empty() && !is_compressed_file(file_name) {
+        let tmp = compress(&buf);
+        if !tmp.is_empty() && tmp.len() < buf.len() {
+            buf = tmp;
+            return (buf, true);
+        }
+    }
+    (buf, false)
+}
+
+/// Decode a block payload produced by `encode_block_payload`.
+pub fn decode_block_payload(data: &[u8], compressed: bool) -> ResultType<Vec<u8>> {
+    if !compressed {
+        return Ok(data.to_vec());
+    }
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = decompress(data);
+    if out.is_empty() {
+        bail!("Failed to decompress file transfer block");
+    }
+    Ok(out)
+}
+
+/// Open a file for sequential reading with shared access on Windows so files held open
+/// by other applications remain readable.
+pub fn open_file_for_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x00000001;
+        const FILE_SHARE_WRITE: u32 = 0x00000002;
+        const FILE_SHARE_DELETE: u32 = 0x00000004;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x08000000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+    }
 }
 
 pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
@@ -903,7 +956,7 @@ impl TransferJob {
             }
         }
         if block.compressed {
-            let tmp = decompress(&block.data);
+            let tmp = decode_block_payload(&block.data, true)?;
             self.data_stream
                 .as_mut()
                 .ok_or(anyhow!("data stream is None"))?
@@ -1056,8 +1109,7 @@ impl TransferJob {
             }
             DataSource::MemoryCursor(..) => "",
         };
-        const BUF_SIZE: usize = 128 * 1024;
-        let mut buf: Vec<u8> = vec![0; BUF_SIZE];
+        let mut buf: Vec<u8> = vec![0; DEFAULT_BLOCK_SIZE];
         let mut compressed = false;
         let mut offset: usize = 0;
         loop {
@@ -1081,7 +1133,7 @@ impl TransferJob {
                 }
                 Ok(n) => {
                     offset += n;
-                    if n == 0 || offset == BUF_SIZE {
+                    if n == 0 || offset == DEFAULT_BLOCK_SIZE {
                         break;
                     }
                 }
@@ -1103,12 +1155,10 @@ impl TransferJob {
             self.file_is_waiting = false;
         } else {
             self.finished_size += offset as u64;
-            if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name) {
-                let tmp = compress(&buf);
-                if tmp.len() < buf.len() {
-                    buf = tmp;
-                    compressed = true;
-                }
+            if matches!(self.data_source, DataSource::FilePath(_)) {
+                let (encoded, is_compressed) = encode_block_payload(buf, name);
+                buf = encoded;
+                compressed = is_compressed;
             }
             self.transferred += buf.len() as u64;
         }
@@ -1943,5 +1993,52 @@ mod tests {
         // Cameras and phones name their photos IMG_0001.JPG.
         assert!(is_compressed_file("IMG_0001.JPG"));
         assert!(is_compressed_file("Backup.ZIP"));
+    }
+
+    #[test]
+    fn encode_decode_block_payload_roundtrip() {
+        let compressible = vec![b'A'; 64 * 1024];
+        let (enc, is_cmp) = encode_block_payload(compressible.clone(), "notes.txt");
+        assert!(is_cmp);
+        assert!(enc.len() < compressible.len());
+        assert_eq!(decode_block_payload(&enc, true).unwrap(), compressible);
+
+        // Already-compressed extensions skip zstd.
+        let (raw, is_cmp) = encode_block_payload(compressible.clone(), "archive.ZIP");
+        assert!(!is_cmp);
+        assert_eq!(raw, compressible);
+        assert_eq!(decode_block_payload(&raw, false).unwrap(), compressible);
+
+        // Empty payloads stay empty.
+        let (empty, is_cmp) = encode_block_payload(Vec::new(), "empty.txt");
+        assert!(!is_cmp);
+        assert!(empty.is_empty());
+        assert!(decode_block_payload(&[], true).unwrap().is_empty());
+        assert!(decode_block_payload(&[], false).unwrap().is_empty());
+
+        // Incompressible data falls back to raw.
+        let mut x: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut rand_buf = vec![0u8; 32 * 1024];
+        for c in rand_buf.chunks_exact_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            c.copy_from_slice(&x.to_le_bytes());
+        }
+        let (enc_rand, is_cmp) = encode_block_payload(rand_buf.clone(), "blob.bin");
+        assert!(!is_cmp);
+        assert_eq!(enc_rand, rand_buf);
+    }
+
+    #[test]
+    fn open_file_for_sequential_read_opens_existing_file() {
+        let tmp_root = TestTempDir::new("rustdesk_seq_read");
+        std::fs::create_dir_all(&tmp_root.path).expect("create temp dir");
+        let file = tmp_root.join("data.bin");
+        std::fs::write(&file, b"hello sequential").expect("write file");
+        let mut f = open_file_for_sequential_read(&file).expect("open sequential");
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut out).expect("read");
+        assert_eq!(out, b"hello sequential");
     }
 }

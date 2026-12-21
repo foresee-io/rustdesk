@@ -576,6 +576,41 @@ message CliprdrFiles {
   repeated CliprdrFile files = 1;
 }
 
+message CliprdrStreamStart {
+  uint32 stream_id = 1;
+  uint32 list_index = 2;
+  uint64 offset = 3;
+  bool have_clip_data_id = 4;
+  int32 clip_data_id = 5;
+  uint32 initial_credits = 6;
+  uint32 block_size = 7;
+}
+
+message CliprdrStreamCredit {
+  uint32 stream_id = 1;
+  uint32 add_bytes = 2;
+  uint32 block_size = 3;
+}
+
+message CliprdrStreamCancel {
+  uint32 stream_id = 1;
+}
+
+message CliprdrStreamBlock {
+  uint32 stream_id = 1;
+  uint32 list_index = 2;
+  uint64 offset = 3;
+  uint32 raw_len = 4;
+  FileTransferBlock block = 5;
+}
+
+message CliprdrStreamDone {
+  uint32 stream_id = 1;
+  uint32 list_index = 2;
+  string error = 3;
+  bool fallback_pull = 4;
+}
+
 message Cliprdr {
   oneof union {
     CliprdrMonitorReady ready = 1;
@@ -587,6 +622,11 @@ message Cliprdr {
     CliprdrFileContentsResponse file_contents_response = 7;
     CliprdrTryEmpty try_empty = 8;
     CliprdrFiles files = 9;
+    CliprdrStreamStart stream_start = 10;
+    CliprdrStreamCredit stream_credit = 11;
+    CliprdrStreamCancel stream_cancel = 12;
+    CliprdrStreamBlock stream_block = 13;
+    CliprdrStreamDone stream_done = 14;
   }
 }
 

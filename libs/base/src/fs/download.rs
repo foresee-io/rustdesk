@@ -1,12 +1,13 @@
 use super::{
-    get_string, is_write_need_confirmation, join_validated_path, validate_file_name_no_traversal,
-    validate_no_symlink_components, DataSource, DataStream, DigestCheckResult, TransferJob,
+    decode_block_payload, get_string, is_write_need_confirmation, join_validated_path,
+    validate_file_name_no_traversal, validate_no_symlink_components, DataSource, DataStream,
+    DigestCheckResult, TransferJob,
 };
 use crate::message_proto::{
     file_transfer_send_confirm_request, FileEntry, FileTransferBlock, FileTransferDigest,
     FileTransferSendConfirmRequest, FileType,
 };
-use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
+use hbb_common::{anyhow::anyhow, bail, ResultType};
 use std::{
     borrow::Cow,
     io::ErrorKind,
@@ -290,7 +291,7 @@ impl TransferJob {
             self.start_download_file(block.file_num).await?;
         }
         let data = if block.compressed {
-            Cow::Owned(decompress(&block.data))
+            Cow::Owned(decode_block_payload(&block.data, true)?)
         } else {
             Cow::Borrowed(block.data.as_ref())
         };
