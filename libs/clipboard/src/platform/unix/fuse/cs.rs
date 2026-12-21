@@ -455,7 +455,7 @@ impl fuser::Filesystem for FuseServer {
             if off_u64 >= entry.attributes.size || size == 0 {
                 Vec::new()
             } else {
-                let want = size.min(entry.attributes.size.saturating_sub(off_u64)) as usize;
+                let want = (size as u64).min(entry.attributes.size.saturating_sub(off_u64)) as usize;
                 let mut buf = vec![0u8; want];
                 let conn_id = entry.conn_id;
                 match crate::stream_rx::global().read(
