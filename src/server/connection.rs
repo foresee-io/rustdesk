@@ -6918,7 +6918,6 @@ async fn start_ipc(
                                 raw_len,
                                 data: _,
                                 compressed,
-                                blk_id,
                             }) => {
                                 let raw_data = stream.next_raw().await?;
                                 tx_from_cm.send(ipc::Data::ClipboardFile(
@@ -6929,7 +6928,6 @@ async fn start_ipc(
                                         raw_len,
                                         data: raw_data.to_vec(),
                                         compressed,
-                                        blk_id,
                                     },
                                 ))?;
                             }
@@ -6993,7 +6991,6 @@ async fn start_ipc(
                                     raw_len,
                                     data,
                                     compressed,
-                                    blk_id,
                                 }) => {
                                     stream
                                         .send_with_raw(
@@ -7005,7 +7002,6 @@ async fn start_ipc(
                                                     raw_len,
                                                     data: Vec::new(),
                                                     compressed,
-                                                    blk_id,
                                                 },
                                             ),
                                             Bytes::from(data),

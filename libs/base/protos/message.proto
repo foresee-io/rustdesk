@@ -582,10 +582,9 @@ message CliprdrStreamStart {
   uint32 stream_id = 1;
   uint32 list_index = 2;
   uint64 offset = 3;
-  bool have_clip_data_id = 4;
-  int32 clip_data_id = 5;
-  uint32 initial_credits = 6;
-  uint32 block_size = 7;
+  int32 clip_data_id = 4;
+  uint32 initial_credits = 5;
+  uint32 block_size = 6;
 }
 
 message CliprdrStreamCredit {
@@ -608,9 +607,8 @@ message CliprdrStreamBlock {
 
 message CliprdrStreamDone {
   uint32 stream_id = 1;
-  uint32 list_index = 2;
-  string error = 3;
-  bool fallback_pull = 4;
+  string error = 2;
+  bool fallback_pull = 3;
 }
 
 message Cliprdr {

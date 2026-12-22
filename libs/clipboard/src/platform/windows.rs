@@ -622,7 +622,6 @@ impl crate::stream_tx::ClipFileListResolver for WindowsFileListResolver {
     fn resolve(
         &self,
         conn_id: i32,
-        have_clip_data_id: bool,
         clip_data_id: i32,
         list_index: u32,
         emit_audit: bool,
@@ -634,7 +633,6 @@ impl crate::stream_tx::ClipFileListResolver for WindowsFileListResolver {
         let _ = crate::ContextSend::proc(|ctx| {
             resolved = ctx.resolve_stream_file(
                 conn_id,
-                have_clip_data_id,
                 clip_data_id,
                 list_index,
                 emit_audit,
@@ -753,7 +751,6 @@ impl CliprdrServiceContext for CliprdrClientContext {
     fn resolve_stream_file(
         &mut self,
         conn_id: i32,
-        have_clip_data_id: bool,
         clip_data_id: i32,
         list_index: u32,
         emit_audit: bool,
@@ -769,7 +766,7 @@ impl CliprdrServiceContext for CliprdrClientContext {
             wf_cliprdr_resolve_file_for_stream(
                 self,
                 conn_id as UINT32,
-                if have_clip_data_id { TRUE } else { FALSE },
+                TRUE,
                 clip_data_id as UINT32,
                 list_index as ULONG,
                 path_buf.as_mut_ptr(),
@@ -977,7 +974,6 @@ pub fn server_clip_file(
             stream_id,
             list_index,
             offset,
-            have_clip_data_id,
             clip_data_id,
             initial_credits,
             block_size,
@@ -988,7 +984,6 @@ pub fn server_clip_file(
                     stream_id,
                     list_index,
                     offset,
-                    have_clip_data_id,
                     clip_data_id,
                     initial_credits,
                     block_size,
@@ -1017,7 +1012,6 @@ pub fn server_clip_file(
             raw_len,
             data,
             compressed,
-            ..
         } => {
             crate::stream_rx::global().on_stream_block(
                 conn_id,
@@ -1032,14 +1026,12 @@ pub fn server_clip_file(
         }
         ClipboardFile::StreamDone {
             stream_id,
-            list_index,
             error,
             fallback_pull,
         } => {
             crate::stream_rx::global().on_stream_done(
                 conn_id,
                 stream_id,
-                list_index,
                 error,
                 fallback_pull,
             );

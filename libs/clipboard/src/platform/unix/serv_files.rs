@@ -471,7 +471,6 @@ impl crate::stream_tx::ClipFileListResolver for UnixFileListResolver {
     fn resolve(
         &self,
         conn_id: i32,
-        have_clip_data_id: bool,
         clip_data_id: i32,
         list_index: u32,
         emit_audit: bool,
@@ -484,12 +483,11 @@ impl crate::stream_tx::ClipFileListResolver for UnixFileListResolver {
             &mut current,
             &mut retired,
             conn_id,
-            have_clip_data_id.then_some(clip_data_id),
+            Some(clip_data_id),
         ) else {
             return ResolvedStreamFile::Error(format!(
-                "file list {:?} is not available to conn: {}",
-                have_clip_data_id.then_some(clip_data_id),
-                conn_id
+                "file list {} is not available to conn: {}",
+                clip_data_id, conn_id
             ));
         };
         let is_current = std::ptr::eq(&*clip_files, current_ptr);

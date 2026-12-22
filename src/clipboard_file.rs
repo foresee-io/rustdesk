@@ -182,7 +182,6 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
             stream_id,
             list_index,
             offset,
-            have_clip_data_id,
             clip_data_id,
             initial_credits,
             block_size,
@@ -192,7 +191,6 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
                     stream_id,
                     list_index,
                     offset,
-                    have_clip_data_id,
                     clip_data_id,
                     initial_credits,
                     block_size,
@@ -235,7 +233,6 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
             raw_len,
             data,
             compressed,
-            blk_id,
         } => Message {
             union: Some(message::Union::Cliprdr(Cliprdr {
                 union: Some(cliprdr::Union::StreamBlock(CliprdrStreamBlock {
@@ -246,7 +243,6 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
                     block: hbb_common::protobuf::MessageField::some(FileTransferBlock {
                         data: data.into(),
                         compressed,
-                        blk_id,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -257,14 +253,12 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
         },
         ClipboardFile::StreamDone {
             stream_id,
-            list_index,
             error,
             fallback_pull,
         } => Message {
             union: Some(message::Union::Cliprdr(Cliprdr {
                 union: Some(cliprdr::Union::StreamDone(CliprdrStreamDone {
                     stream_id,
-                    list_index,
                     error,
                     fallback_pull,
                     ..Default::default()
@@ -320,7 +314,6 @@ pub fn msg_2_clip(msg: Cliprdr) -> Option<ClipboardFile> {
             stream_id: data.stream_id,
             list_index: data.list_index,
             offset: data.offset,
-            have_clip_data_id: data.have_clip_data_id,
             clip_data_id: data.clip_data_id,
             initial_credits: data.initial_credits,
             block_size: data.block_size,
@@ -342,12 +335,10 @@ pub fn msg_2_clip(msg: Cliprdr) -> Option<ClipboardFile> {
                 raw_len: data.raw_len,
                 data: blk.data.into(),
                 compressed: blk.compressed,
-                blk_id: blk.blk_id,
             })
         }
         Some(cliprdr::Union::StreamDone(data)) => Some(ClipboardFile::StreamDone {
             stream_id: data.stream_id,
-            list_index: data.list_index,
             error: data.error,
             fallback_pull: data.fallback_pull,
         }),
@@ -611,7 +602,6 @@ pub mod unix_file_clip {
                 stream_id,
                 list_index,
                 offset,
-                have_clip_data_id,
                 clip_data_id,
                 initial_credits,
                 block_size,
@@ -622,7 +612,6 @@ pub mod unix_file_clip {
                         stream_id,
                         list_index,
                         offset,
-                        have_clip_data_id,
                         clip_data_id,
                         initial_credits,
                         block_size,
@@ -648,7 +637,6 @@ pub mod unix_file_clip {
                 raw_len,
                 data,
                 compressed,
-                ..
             } => {
                 clipboard::stream_rx::global().on_stream_block(
                     conn_id,
@@ -662,14 +650,12 @@ pub mod unix_file_clip {
             }
             ClipboardFile::StreamDone {
                 stream_id,
-                list_index,
                 error,
                 fallback_pull,
             } => {
                 clipboard::stream_rx::global().on_stream_done(
                     conn_id,
                     stream_id,
-                    list_index,
                     error,
                     fallback_pull,
                 );
@@ -756,7 +742,6 @@ mod tests {
             stream_id: 1,
             list_index: 0,
             offset: 0,
-            have_clip_data_id: false,
             clip_data_id: 0,
             initial_credits: 1024,
             block_size: 1024,
@@ -832,7 +817,6 @@ mod tests {
                 stream_id: 1,
                 list_index: 2,
                 offset: 4096,
-                have_clip_data_id: true,
                 clip_data_id: 77,
                 initial_credits: 1024 * 1024,
                 block_size: 128 * 1024,
@@ -850,11 +834,9 @@ mod tests {
                 raw_len: 5,
                 data: b"hello".to_vec(),
                 compressed: true,
-                blk_id: 3,
             },
             ClipboardFile::StreamDone {
                 stream_id: 1,
-                list_index: 4,
                 error: "oops".to_string(),
                 fallback_pull: true,
             },

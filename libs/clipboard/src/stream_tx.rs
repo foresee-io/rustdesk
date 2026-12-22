@@ -44,7 +44,6 @@ pub trait ClipFileListResolver: Send + Sync + 'static {
     fn resolve(
         &self,
         conn_id: i32,
-        have_clip_data_id: bool,
         clip_data_id: i32,
         list_index: u32,
         emit_audit: bool,
@@ -56,7 +55,6 @@ pub struct StreamStartReq {
     pub stream_id: u32,
     pub list_index: u32,
     pub offset: u64,
-    pub have_clip_data_id: bool,
     pub clip_data_id: i32,
     pub initial_credits: u32,
     pub block_size: u32,
@@ -154,7 +152,6 @@ impl ClipStreamManager {
             // Never leave the receiver waiting for a stream that will not come.
             let _ = emit(ClipboardFile::StreamDone {
                 stream_id,
-                list_index: 0,
                 error: "clipboard stream: cannot start sender".to_owned(),
                 fallback_pull: false,
             });
@@ -254,7 +251,6 @@ fn run_stream_worker<F>(
 {
     let mut cur_index = req.list_index;
     let mut cur_offset = req.offset;
-    let mut blk_id: u32 = 0;
     let mut audit_emitted = false;
 
     loop {
@@ -263,7 +259,6 @@ fn run_stream_worker<F>(
         }
         match resolver.resolve(
             conn_id,
-            req.have_clip_data_id,
             req.clip_data_id,
             cur_index,
             !audit_emitted && cur_offset == 0,
@@ -276,7 +271,6 @@ fn run_stream_worker<F>(
             ResolvedStreamFile::EndOfList => {
                 let _ = emit(ClipboardFile::StreamDone {
                     stream_id: req.stream_id,
-                    list_index: cur_index,
                     error: String::new(),
                     fallback_pull: false,
                 });
@@ -289,7 +283,6 @@ fn run_stream_worker<F>(
                 // silently truncate the paste.
                 let _ = emit(ClipboardFile::StreamDone {
                     stream_id: req.stream_id,
-                    list_index: cur_index,
                     error: String::new(),
                     fallback_pull: true,
                 });
@@ -298,7 +291,6 @@ fn run_stream_worker<F>(
             ResolvedStreamFile::Error(err) => {
                 let _ = emit(ClipboardFile::StreamDone {
                     stream_id: req.stream_id,
-                    list_index: cur_index,
                     error: err,
                     fallback_pull: false,
                 });
@@ -316,7 +308,6 @@ fn run_stream_worker<F>(
                     Err(e) => {
                         let _ = emit(ClipboardFile::StreamDone {
                             stream_id: req.stream_id,
-                            list_index: cur_index,
                             error: format!("open {:?} failed: {}", path, e),
                             fallback_pull: false,
                         });
@@ -334,7 +325,6 @@ fn run_stream_worker<F>(
                     if !ok {
                         let _ = emit(ClipboardFile::StreamDone {
                             stream_id: req.stream_id,
-                            list_index: cur_index,
                             error: format!("file {:?} changed since its list was sent", path),
                             fallback_pull: false,
                         });
@@ -353,7 +343,6 @@ fn run_stream_worker<F>(
                     if let Err(e) = file.seek(SeekFrom::Start(cur_offset)) {
                         let _ = emit(ClipboardFile::StreamDone {
                             stream_id: req.stream_id,
-                            list_index: cur_index,
                             error: format!("seek {:?} failed: {}", path, e),
                             fallback_pull: false,
                         });
@@ -369,13 +358,11 @@ fn run_stream_worker<F>(
                         raw_len: 0,
                         data: Vec::new(),
                         compressed: false,
-                        blk_id,
                     })
                     .is_err()
                     {
                         return;
                     }
-                    blk_id = blk_id.wrapping_add(1);
                     cur_index = cur_index.saturating_add(1);
                     cur_offset = 0;
                     continue;
@@ -388,7 +375,6 @@ fn run_stream_worker<F>(
                             if timed_out {
                                 let _ = emit(ClipboardFile::StreamDone {
                                     stream_id: req.stream_id,
-                                    list_index: cur_index,
                                     error: "clipboard stream: no credit from receiver".to_owned(),
                                     fallback_pull: false,
                                 });
@@ -417,7 +403,6 @@ fn run_stream_worker<F>(
                             Err(e) => {
                                 let _ = emit(ClipboardFile::StreamDone {
                                     stream_id: req.stream_id,
-                                    list_index: cur_index,
                                     error: format!("read {:?} failed: {}", path, e),
                                     fallback_pull: false,
                                 });
@@ -430,7 +415,6 @@ fn run_stream_worker<F>(
                         // listed. Report it instead of letting the paste end short.
                         let _ = emit(ClipboardFile::StreamDone {
                             stream_id: req.stream_id,
-                            list_index: cur_index,
                             error: format!("file {:?} is shorter than announced", path),
                             fallback_pull: false,
                         });
@@ -450,14 +434,12 @@ fn run_stream_worker<F>(
                         raw_len,
                         data: payload,
                         compressed,
-                        blk_id,
                     })
                     .is_err()
                     {
                         return;
                     }
                     cur_offset = cur_offset.saturating_add(raw_len as u64);
-                    blk_id = blk_id.wrapping_add(1);
                 }
             }
         }
@@ -489,7 +471,6 @@ mod tests {
         fn resolve(
             &self,
             _conn_id: i32,
-            _have_clip_data_id: bool,
             _clip_data_id: i32,
             list_index: u32,
             _emit_audit: bool,
@@ -572,7 +553,6 @@ mod tests {
                 stream_id: 7,
                 list_index: 0,
                 offset: 0,
-                have_clip_data_id: true,
                 clip_data_id: 42,
                 initial_credits: 1024 * 1024,
                 block_size: DEFAULT_BLOCK_SIZE as u32,
@@ -645,7 +625,6 @@ mod tests {
                 stream_id: 9,
                 list_index: 0,
                 offset: 0,
-                have_clip_data_id: true,
                 clip_data_id: 1,
                 initial_credits: 256 * 1024,
                 block_size: 128 * 1024,
@@ -683,7 +662,6 @@ mod tests {
                 stream_id: 11,
                 list_index: 0,
                 offset: 0,
-                have_clip_data_id: true,
                 clip_data_id: 5,
                 initial_credits: 256 * 1024,
                 block_size: 128 * 1024,
@@ -722,7 +700,6 @@ mod tests {
                 stream_id: 12,
                 list_index: 0,
                 offset: 0,
-                have_clip_data_id: true,
                 clip_data_id: 6,
                 initial_credits: DEFAULT_BLOCK_SIZE as u32,
                 block_size: DEFAULT_BLOCK_SIZE as u32,
@@ -771,7 +748,6 @@ mod tests {
                 stream_id: sid,
                 list_index: 0,
                 offset: 0,
-                have_clip_data_id: true,
                 clip_data_id: 1,
                 initial_credits: 4 * 1024 * 1024,
                 block_size: 128 * 1024,
@@ -847,11 +823,9 @@ mod tests {
         match out.last().unwrap() {
             ClipboardFile::StreamDone {
                 fallback_pull,
-                list_index,
                 ..
             } => {
                 assert!(*fallback_pull);
-                assert_eq!(*list_index, 1);
             }
             other => panic!("expected StreamDone, got {:?}", other),
         }

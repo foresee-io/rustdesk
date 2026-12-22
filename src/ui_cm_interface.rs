@@ -853,7 +853,6 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             raw_len,
                             data,
                             compressed,
-                            blk_id,
                         }) => {
                             if let Err(e) = self
                                 .stream
@@ -866,7 +865,6 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                             raw_len,
                                             data: Vec::new(),
                                             compressed,
-                                            blk_id,
                                         },
                                     ),
                                     bytes::Bytes::from(data),

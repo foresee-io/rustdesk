@@ -84,7 +84,7 @@ struct ConnRxState {
     /// answered. The sender can only pass that byte count once the grant reached it, so the
     /// first block beyond it measures the round trip (see `on_stream_block`).
     credit_marks: VecDeque<(Instant, u64)>,
-    done: Option<(u32, String)>, // (list_index, error)
+    done: Option<String>, // error message (empty on clean end-of-list)
     ctrl: AdaptivePipeCtrl,
 
     // Fallback pull mode (per clip_data_id that returned fallback_pull = true)
@@ -340,7 +340,6 @@ impl ClipStreamReceiver {
                     stream_id,
                     list_index,
                     offset,
-                    have_clip_data_id: true,
                     clip_data_id,
                     initial_credits: init_credits,
                     block_size,
@@ -421,10 +420,18 @@ impl ClipStreamReceiver {
                 if !st.queue.is_empty() {
                     break;
                 }
-                if st.done.is_some() {
+                if let Some(err) = st.done.take() {
                     // Either the sender failed, or it ended the list while this file is
                     // still incomplete (it was shorter than announced): never report the
                     // latter as a short read, which the OS would take as the end of file.
+                    if !err.is_empty() {
+                        hbb_common::log::warn!(
+                            "clipboard stream {} (index {}) failed: {}",
+                            st.stream_id,
+                            list_index,
+                            err
+                        );
+                    }
                     st.reset_push();
                     return Err(RxError::Failed);
                 }
@@ -740,7 +747,7 @@ impl ClipStreamReceiver {
             && (raw_len as u64)
                 <= st.in_flight_credits.saturating_add(MIN_READ_CHUNK as u64);
         if !(contiguous && len_ok && within_credit) {
-            st.done = Some((list_index, "clipboard stream protocol violation".to_owned()));
+            st.done = Some("clipboard stream protocol violation".to_owned());
             entry.1.notify_all();
             return;
         }
@@ -782,7 +789,6 @@ impl ClipStreamReceiver {
         &self,
         conn_id: i32,
         stream_id: u32,
-        list_index: u32,
         error: String,
         fallback_pull: bool,
     ) {
@@ -798,7 +804,7 @@ impl ClipStreamReceiver {
             st.fallback_clip_data_ids.insert(cid, true);
             st.reset_push();
         } else {
-            st.done = Some((list_index, error));
+            st.done = Some(error);
         }
         entry.1.notify_all();
     }
@@ -907,7 +913,6 @@ mod tests {
         fn resolve(
             &self,
             _conn_id: i32,
-            _have_clip_data_id: bool,
             _clip_data_id: i32,
             list_index: u32,
             _emit_audit: bool,
@@ -961,7 +966,6 @@ mod tests {
                         stream_id,
                         list_index,
                         offset,
-                        have_clip_data_id,
                         clip_data_id,
                         initial_credits,
                         block_size,
@@ -974,7 +978,6 @@ mod tests {
                                 stream_id,
                                 list_index,
                                 offset,
-                                have_clip_data_id,
                                 clip_data_id,
                                 initial_credits,
                                 block_size,
@@ -989,7 +992,6 @@ mod tests {
                                         raw_len,
                                         data,
                                         compressed,
-                                        ..
                                     } => rx_clone.on_stream_block(
                                         1,
                                         stream_id,
@@ -1001,13 +1003,11 @@ mod tests {
                                     ),
                                     ClipboardFile::StreamDone {
                                         stream_id,
-                                        list_index,
                                         error,
                                         fallback_pull,
                                     } => rx_clone.on_stream_done(
                                         1,
                                         stream_id,
-                                        list_index,
                                         error,
                                         fallback_pull,
                                     ),
@@ -1064,7 +1064,7 @@ mod tests {
         let emit = move |msg: ClipboardFile| -> Result<(), CliprdrError> {
             match msg {
                 ClipboardFile::StreamStart { stream_id, .. } => {
-                    rx_clone.on_stream_done(7, stream_id, 0, String::new(), true);
+                    rx_clone.on_stream_done(7, stream_id, String::new(), true);
                 }
                 ClipboardFile::FileContentsRequest {
                     stream_id,
@@ -1114,7 +1114,6 @@ mod tests {
                         stream_id,
                         list_index,
                         offset,
-                        have_clip_data_id,
                         clip_data_id,
                         initial_credits,
                         block_size,
@@ -1127,7 +1126,6 @@ mod tests {
                                 stream_id,
                                 list_index,
                                 offset,
-                                have_clip_data_id,
                                 clip_data_id,
                                 initial_credits,
                                 block_size,
@@ -1142,7 +1140,6 @@ mod tests {
                                         raw_len,
                                         data,
                                         compressed,
-                                        ..
                                     } => rx_clone.on_stream_block(
                                         10,
                                         stream_id,
@@ -1154,13 +1151,11 @@ mod tests {
                                     ),
                                     ClipboardFile::StreamDone {
                                         stream_id,
-                                        list_index,
                                         error,
                                         fallback_pull,
                                     } => rx_clone.on_stream_done(
                                         10,
                                         stream_id,
-                                        list_index,
                                         error,
                                         fallback_pull,
                                     ),

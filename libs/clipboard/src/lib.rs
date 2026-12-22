@@ -76,7 +76,6 @@ pub trait CliprdrServiceContext: Send + Sync {
     fn resolve_stream_file(
         &mut self,
         _conn_id: i32,
-        _have_clip_data_id: bool,
         _clip_data_id: i32,
         _list_index: u32,
         _emit_audit: bool,
@@ -156,7 +155,6 @@ pub enum ClipboardFile {
         stream_id: u32,
         list_index: u32,
         offset: u64,
-        have_clip_data_id: bool,
         clip_data_id: i32,
         initial_credits: u32,
         block_size: u32,
@@ -176,11 +174,9 @@ pub enum ClipboardFile {
         raw_len: u32,
         data: Vec<u8>,
         compressed: bool,
-        blk_id: u32,
     },
     StreamDone {
         stream_id: u32,
-        list_index: u32,
         error: String,
         fallback_pull: bool,
     },
