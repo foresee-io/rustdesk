@@ -4484,6 +4484,9 @@ static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard_ctx, UINT32 connID)
 }
 
 /* Resolve a file entry for the shared Rust push-stream sender (stream_tx.rs).
+ * Threading: like every other server_* entry point it is only called with the ContextSend mutex
+ * held, the same one that serializes the callers replacing the file list, so it never runs
+ * concurrently with them. It copies the path out; the file is read without holding the lock.
  * Return codes:
  *   0 = Disk file (pathBuf / outSize / outMtime / outIsRetired filled)
  *   1 = Directory (skip and advance)

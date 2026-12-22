@@ -239,9 +239,12 @@ impl BulkSendQueue {
     #[inline]
     pub fn pop_front(&mut self) -> Option<Message> {
         let msg = self.queue.pop_front();
-        if self.queue.is_empty() {
-            self.since = None;
-        }
+        // since tracks the age of the current head, so each message gets its own bound.
+        self.since = if self.queue.is_empty() {
+            None
+        } else {
+            Some(std::time::Instant::now())
+        };
         msg
     }
 }
@@ -3804,5 +3807,19 @@ mod tests {
         assert!(q.pop_front().is_some());
         assert!(q.is_empty());
         assert!(!q.is_starving());
+    }
+
+    #[test]
+    fn test_bulk_send_queue_head_age_resets() {
+        let mut q = BulkSendQueue::new();
+        q.push(Message::new());
+        q.push(Message::new());
+        q.since = Some(std::time::Instant::now() - CLIP_BULK_MAX_DELAY * 2);
+        assert!(q.is_starving());
+        assert!(q.pop_front().is_some());
+        // The new head has not waited yet, so UI traffic may be served again.
+        assert!(!q.is_starving());
+        assert!(q.pop_front().is_some());
+        assert!(q.since.is_none());
     }
 }

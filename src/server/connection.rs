@@ -923,6 +923,7 @@ impl Connection<'_> {
                                 #[cfg(feature = "unix-file-copy-paste")]
                                 if !enabled {
                                     conn.try_empty_file_clipboard();
+                                    clipboard::stream_tx::cancel_conn(conn.inner.id());
                                 }
                                 #[cfg(feature = "unix-file-copy-paste")]
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -1021,6 +1022,7 @@ impl Connection<'_> {
                                         &clip,
                                         clipboard::ClipboardFile::FileContentsResponse { .. }
                                             | clipboard::ClipboardFile::StreamBlock { .. }
+                                            | clipboard::ClipboardFile::StreamDone { .. }
                                     ) {
                                         conn.clip_bulk_queue.push(clip_2_msg(clip));
                                     } else {
@@ -3747,6 +3749,7 @@ impl Connection<'_> {
                                         union: Some(
                                             cliprdr::Union::FileContentsResponse(_)
                                                 | cliprdr::Union::StreamBlock(_)
+                                                | cliprdr::Union::StreamDone(_)
                                         ),
                                         ..
                                     }))
@@ -5321,6 +5324,7 @@ impl Connection<'_> {
                 #[cfg(feature = "unix-file-copy-paste")]
                 if !self.enable_file_transfer {
                     self.try_empty_file_clipboard();
+                    clipboard::stream_tx::cancel_conn(self.inner.id());
                 }
                 #[cfg(feature = "unix-file-copy-paste")]
                 if let Some(s) = self.server.upgrade() {
@@ -6609,7 +6613,12 @@ impl Connection<'_> {
         }
         let is_stopping_allowed = clip.is_stopping_allowed();
         let file_transfer_enabled = self.file_transfer_enabled();
-        let stop = is_stopping_allowed && !file_transfer_enabled;
+        // Pushed stream data is not a stoppable message; drop it once file transfer is off.
+        let is_stream_data = matches!(
+            clip,
+            clipboard::ClipboardFile::StreamBlock { .. } | clipboard::ClipboardFile::StreamDone { .. }
+        );
+        let stop = (is_stopping_allowed || is_stream_data) && !file_transfer_enabled;
         log::debug!(
             "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
             stop, is_stopping_allowed, file_transfer_enabled);
@@ -6624,11 +6633,13 @@ impl Connection<'_> {
                 // If one way file transfer is enabled, don't send clipboard file to client
             } else {
                 // Maybe we should end the connection, because copy&paste files causes everything to wait.
-                allow_err!(
-                    self.stream
-                        .send(&crate::clipboard_file::clip_2_msg(clip))
-                        .await
-                );
+                let msg = crate::clipboard_file::clip_2_msg(clip);
+                if is_stream_data {
+                    // Keep blocks and the final done in order, and yield to video.
+                    self.clip_bulk_queue.push(msg);
+                } else {
+                    allow_err!(self.stream.send(&msg).await);
+                }
             }
         }
     }

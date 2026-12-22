@@ -9,7 +9,9 @@
 use crate::{
     pipe_ctrl::{
         AdaptivePipeCtrl, PIPE_INIT_CREDITS, PIPE_MAX_SLOTS, PIPE_MIN_CHUNK_SIZE,
+        PIPE_STREAM_MAX_BLOCK_SIZE,
     },
+    stream_tx::MIN_READ_CHUNK,
     ClipboardFile, CliprdrError,
 };
 use base::fs::decode_block_payload;
@@ -26,6 +28,15 @@ use std::{
 const FILECONTENTS_RANGE: i32 = 0x2;
 const CB_RESPONSE_OK: i32 = 0x1;
 const CV_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a fresh push stream may stay silent before the peer is assumed not to know
+/// `StreamStart` (it drops unknown `Cliprdr` variants without answering) and the list is
+/// read by pull instead. Several RTTs of even a satellite link, far below the response
+/// timeout; a merely slow sender only costs speed, since pull works against any peer.
+const FIRST_BLOCK_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxError {
@@ -65,7 +76,14 @@ struct ConnRxState {
     queue: VecDeque<RxBlock>,
     buffered_raw_bytes: u64,
     in_flight_credits: u64,
-    credit_sent_at: Option<Instant>,
+    stream_started: Option<Instant>,
+    /// Raw bytes granted (initial credits included) and received on the current stream.
+    granted_total: u64,
+    recv_total: u64,
+    /// `(sent_at, granted_total before the grant)` of every grant the sender has not yet
+    /// answered. The sender can only pass that byte count once the grant reached it, so the
+    /// first block beyond it measures the round trip (see `on_stream_block`).
+    credit_marks: VecDeque<(Instant, u64)>,
     done: Option<(u32, String)>, // (list_index, error)
     ctrl: AdaptivePipeCtrl,
 
@@ -95,7 +113,10 @@ impl Default for ConnRxState {
             queue: VecDeque::new(),
             buffered_raw_bytes: 0,
             in_flight_credits: 0,
-            credit_sent_at: None,
+            stream_started: None,
+            granted_total: 0,
+            recv_total: 0,
+            credit_marks: VecDeque::new(),
             done: None,
             ctrl: AdaptivePipeCtrl::new(),
             fallback_clip_data_ids: HashMap::new(),
@@ -119,7 +140,10 @@ impl ConnRxState {
         self.queue.clear();
         self.buffered_raw_bytes = 0;
         self.in_flight_credits = 0;
-        self.credit_sent_at = None;
+        self.stream_started = None;
+        self.granted_total = 0;
+        self.recv_total = 0;
+        self.credit_marks.clear();
         self.done = None;
         self.ctrl.reset();
     }
@@ -180,6 +204,23 @@ impl ConnRxState {
         }
         false
     }
+}
+
+/// Ends the current push stream after a failure the sender cannot know about.
+fn abort_push(
+    entry: &Arc<(Mutex<ConnRxState>, Condvar)>,
+    emit: &dyn Fn(ClipboardFile) -> Result<(), CliprdrError>,
+) -> RxError {
+    let sid = {
+        let mut st = entry.0.lock().unwrap();
+        let sid = st.active.then_some(st.stream_id);
+        st.reset_push();
+        sid
+    };
+    if let Some(stream_id) = sid {
+        let _ = emit(ClipboardFile::StreamCancel { stream_id });
+    }
+    RxError::Failed
 }
 
 pub struct ClipStreamReceiver {
@@ -292,7 +333,9 @@ impl ClipStreamReceiver {
                 st.next_expected_offset = offset;
                 st.cur_file_size = file_size;
                 st.in_flight_credits = init_credits as u64;
-                st.credit_sent_at = Some(Instant::now());
+                st.stream_started = Some(Instant::now());
+                st.granted_total = init_credits as u64;
+                st.credit_marks.push_back((Instant::now(), 0));
                 start_msg = Some(ClipboardFile::StreamStart {
                     stream_id,
                     list_index,
@@ -343,6 +386,32 @@ impl ClipStreamReceiver {
                     )?;
                     return Ok(total + written);
                 }
+                // Nothing at all came back for a fresh stream: the peer does not speak push
+                // streams. Pull from here on, which every peer serves.
+                if st.recv_total == 0
+                    && st.queue.is_empty()
+                    && st.done.is_none()
+                    && st.active
+                    && st.stream_started.map_or(false, |t| t.elapsed() >= FIRST_BLOCK_TIMEOUT)
+                {
+                    let stream_id = st.stream_id;
+                    st.fallback_clip_data_ids.insert(clip_data_id, true);
+                    st.reset_push();
+                    drop(st);
+                    let _ = emit(ClipboardFile::StreamCancel { stream_id });
+                    let written = self.read_fallback_pull(
+                        &entry,
+                        clip_data_id,
+                        list_index,
+                        cur_offset,
+                        file_size,
+                        &mut dst[total..],
+                        timeout,
+                        is_stopped,
+                        emit,
+                    )?;
+                    return Ok(total + written);
+                }
                 // Disconnect (cancel_conn) clears `active` and wakes this condvar so the OS
                 // copy dialog (Explorer IStream / FUSE / Finder) fails cleanly and
                 // immediately instead of hanging until the 30 s response timeout.
@@ -352,16 +421,12 @@ impl ClipStreamReceiver {
                 if !st.queue.is_empty() {
                     break;
                 }
-                if let Some((done_idx, ref err)) = st.done {
-                    if !err.is_empty() {
-                        st.reset_push();
-                        return Err(RxError::Failed);
-                    }
-                    if done_idx >= list_index {
-                        return Ok(total);
-                    }
+                if st.done.is_some() {
+                    // Either the sender failed, or it ended the list while this file is
+                    // still incomplete (it was shorter than announced): never report the
+                    // latter as a short read, which the OS would take as the end of file.
                     st.reset_push();
-                    return Ok(total);
+                    return Err(RxError::Failed);
                 }
                 if wait_start.elapsed() >= timeout {
                     let sid = st.active.then_some(st.stream_id);
@@ -378,8 +443,9 @@ impl ClipStreamReceiver {
 
             let front_idx = st.queue.front().unwrap().list_index;
             if front_idx > list_index {
-                // Sender already moved past this file (EOF reached).
-                return Ok(total);
+                // The sender moved past this file before delivering all of it.
+                drop(st);
+                return Err(abort_push(&entry, emit));
             }
             if front_idx < list_index {
                 let popped = st.queue.pop_front().unwrap();
@@ -395,28 +461,20 @@ impl ClipStreamReceiver {
             drop(st);
 
             if blk.raw_len == 0 {
-                let mut st = entry.0.lock().unwrap();
-                st.buffered_raw_bytes = st.buffered_raw_bytes.saturating_sub(blk_raw_len);
-                break;
+                // An empty block ends a zero-length file; this file is not (cur_offset <
+                // file_size), so the sender's copy is shorter than announced.
+                return Err(abort_push(&entry, emit));
             }
 
             if blk.decoded.is_none() {
                 match decode_block_payload(&blk.data, blk.compressed) {
-                    Ok(dec) => {
+                    Ok(dec) if dec.len() == blk.raw_len as usize => {
                         blk.data.clear();
                         blk.compressed = false;
                         blk.decoded = Some(dec);
                     }
-                    Err(_) => {
-                        let mut st = entry.0.lock().unwrap();
-                        let sid = st.active.then_some(st.stream_id);
-                        st.reset_push();
-                        drop(st);
-                        if let Some(stream_id) = sid {
-                            let _ = emit(ClipboardFile::StreamCancel { stream_id });
-                        }
-                        return Err(RxError::Failed);
-                    }
+                    // Undecodable, or not the size the block announced.
+                    _ => return Err(abort_push(&entry, emit)),
                 }
             }
 
@@ -424,7 +482,9 @@ impl ClipStreamReceiver {
             let rel = cur_offset.saturating_sub(blk_offset) as usize;
             let start_pos = rel.max(blk.consumed);
             let avail = decoded.len().saturating_sub(start_pos);
-            let need = dst.len() - total;
+            // Never hand out more than the announced size, whatever the sender delivered.
+            let need = (dst.len() - total)
+                .min((file_size - cur_offset).min(usize::MAX as u64) as usize);
             let to_copy = avail.min(need);
             if to_copy > 0 {
                 dst[total..total + to_copy].copy_from_slice(&decoded[start_pos..start_pos + to_copy]);
@@ -445,7 +505,9 @@ impl ClipStreamReceiver {
                     if st.active && st.done.is_none() && delta >= bs as u64 {
                         let add = delta.min(u32::MAX as u64) as u32;
                         st.in_flight_credits = st.in_flight_credits.saturating_add(add as u64);
-                        st.credit_sent_at = Some(Instant::now());
+                        let before = st.granted_total;
+                        st.credit_marks.push_back((Instant::now(), before));
+                        st.granted_total = before.saturating_add(add as u64);
                         credit_msg = Some(ClipboardFile::StreamCredit {
                             stream_id: st.stream_id,
                             add_bytes: add,
@@ -663,10 +725,40 @@ impl ClipStreamReceiver {
         if !st.active || st.stream_id != stream_id {
             return;
         }
-        // Sample network RTT only on the first block after each credit grant so
-        // burst serialization and slow local disk writes do not pollute the
-        // network congestion estimate.
-        if let Some(sent_at) = st.credit_sent_at.take() {
+        // The sender only ever sends what it was granted (it may overshoot by one minimum
+        // read), contiguously, and a block carries exactly the bytes it announces. Anything
+        // else is a broken or hostile peer: stop buffering instead of growing without bound.
+        let contiguous = (list_index == st.next_expected_index
+            && offset == st.next_expected_offset)
+            || (list_index > st.next_expected_index && offset == 0);
+        let len_ok = if compressed {
+            data.len() <= raw_len as usize
+        } else {
+            data.len() == raw_len as usize
+        };
+        let within_credit = raw_len <= PIPE_STREAM_MAX_BLOCK_SIZE
+            && (raw_len as u64)
+                <= st.in_flight_credits.saturating_add(MIN_READ_CHUNK as u64);
+        if !(contiguous && len_ok && within_credit) {
+            st.done = Some((list_index, "clipboard stream protocol violation".to_owned()));
+            entry.1.notify_all();
+            return;
+        }
+        // The RTT is the time from a credit grant to the first byte beyond what was granted
+        // before it: the sender could not send that byte earlier. Sampling per block instead
+        // would time the gap between blocks, which hides queuing behind a slow link. The
+        // sender may overshoot a grant by one minimum read, so require more than that.
+        st.recv_total = st.recv_total.saturating_add(raw_len as u64);
+        let mut answered: Option<Instant> = None;
+        while let Some(&(sent_at, before)) = st.credit_marks.front() {
+            if st.recv_total > before.saturating_add(MIN_READ_CHUNK as u64) {
+                answered = Some(sent_at);
+                st.credit_marks.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(sent_at) = answered {
             let rtt_us = sent_at.elapsed().as_micros() as u64;
             st.ctrl.on_block_arrived(rtt_us);
         }
@@ -1130,11 +1222,75 @@ mod tests {
             let mut st = entry.0.lock().unwrap();
             st.active = true;
             st.stream_id = 42;
-            st.credit_sent_at = Some(Instant::now());
+            st.in_flight_credits = 1024 * 1024;
+            st.granted_total = 1024 * 1024;
+            st.credit_marks.push_back((Instant::now(), 0));
         }
+        // Within the sender's overshoot of the grant: not an answer yet.
         rx.on_stream_block(91, 42, 0, 0, 1024, vec![1u8; 1024], false);
-        assert!(entry.0.lock().unwrap().credit_sent_at.is_none());
-        rx.on_stream_block(91, 42, 0, 1024, 1024, vec![2u8; 1024], false);
-        assert!(entry.0.lock().unwrap().credit_sent_at.is_none());
+        assert_eq!(entry.0.lock().unwrap().credit_marks.len(), 1);
+        // Beyond it: one sample, however many marks it answers.
+        let big = MIN_READ_CHUNK as u32;
+        rx.on_stream_block(91, 42, 0, 1024, big, vec![2u8; big as usize], false);
+        assert!(entry.0.lock().unwrap().credit_marks.is_empty());
+    }
+
+    #[test]
+    fn rejects_blocks_beyond_credit_or_not_contiguous() {
+        let rx = Arc::new(ClipStreamReceiver::new());
+        let entry = rx.get_or_create_conn(92);
+        {
+            let mut st = entry.0.lock().unwrap();
+            st.active = true;
+            st.stream_id = 43;
+            st.in_flight_credits = 4096;
+        }
+        // Not contiguous with the expected (index 0, offset 0).
+        rx.on_stream_block(92, 43, 0, 5, 16, vec![0u8; 16], false);
+        assert!(entry.0.lock().unwrap().done.is_some());
+        assert!(entry.0.lock().unwrap().queue.is_empty());
+
+        let entry = rx.get_or_create_conn(93);
+        {
+            let mut st = entry.0.lock().unwrap();
+            st.active = true;
+            st.stream_id = 44;
+            st.in_flight_credits = 4096;
+        }
+        // Far more than granted.
+        let n = PIPE_STREAM_MAX_BLOCK_SIZE;
+        rx.on_stream_block(93, 44, 0, 0, n, vec![0u8; n as usize], false);
+        assert!(entry.0.lock().unwrap().done.is_some());
+        assert!(entry.0.lock().unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn silent_peer_falls_back_to_pull() {
+        let rx = ClipStreamReceiver::new();
+        let sent = Mutex::new(Vec::new());
+        let emit = |m: ClipboardFile| {
+            sent.lock().unwrap().push(m);
+            Ok(())
+        };
+        let mut buf = vec![0u8; 4096];
+        // The peer never answers anything: push times out quickly, pull then times out.
+        let res = rx.read(
+            95,
+            5,
+            0,
+            0,
+            1024 * 1024,
+            &mut buf,
+            Duration::from_millis(600),
+            &|| false,
+            &emit,
+        );
+        assert_eq!(res, Err(RxError::Timeout));
+        let sent = sent.lock().unwrap();
+        assert!(matches!(sent[0], ClipboardFile::StreamStart { .. }));
+        assert!(matches!(sent[1], ClipboardFile::StreamCancel { .. }));
+        assert!(sent
+            .iter()
+            .any(|m| matches!(m, ClipboardFile::FileContentsRequest { .. })));
     }
 }

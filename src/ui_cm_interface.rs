@@ -699,6 +699,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     #[cfg(target_os = "windows")]
                                     {
                                         self.file_transfer_enabled_peer = _enabled;
+                                        if !_enabled {
+                                            clipboard::stream_tx::cancel_conn(self.conn_id);
+                                        }
                                     }
                                 }
                                 #[cfg(target_os = "windows")]
@@ -886,6 +889,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             #[cfg(target_os = "windows")]
                             if _name == "file" {
                                 self.file_transfer_enabled = *_enabled;
+                                if !*_enabled {
+                                    clipboard::stream_tx::cancel_conn(self.conn_id);
+                                }
                             }
                         }
                         Data::Authorize => {
@@ -910,6 +916,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled, file_transfer_enabled_peer);
                             if stop {
                                 ContextSend::set_is_stopped();
+                            } else if matches!(_clip, clipboard::ClipboardFile::StreamBlock { .. } | clipboard::ClipboardFile::StreamDone { .. })
+                                && !(is_clipboard_enabled && file_transfer_enabled && file_transfer_enabled_peer)
+                            {
+                                // Pushed stream data is not stoppable; drop it once file transfer is off.
                             } else {
                                 if _clip.is_beginning_message() && crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y" {
                                     // If one way file transfer is enabled, don't send clipboard file to client

@@ -392,6 +392,7 @@ pub fn is_file_data_request(msg: &Cliprdr) -> bool {
         Some(cliprdr::Union::FormatDataRequest(_))
             | Some(cliprdr::Union::FileContentsRequest(_))
             | Some(cliprdr::Union::StreamStart(_))
+            | Some(cliprdr::Union::StreamCredit(_))
     )
 }
 
@@ -721,6 +722,12 @@ mod tests {
             have_clip_data_id: false,
             clip_data_id: 0,
             initial_credits: 1024,
+            block_size: 1024,
+        }));
+
+        assert!(is_request(ClipboardFile::StreamCredit {
+            stream_id: 1,
+            add_bytes: 1024,
             block_size: 1024,
         }));
 

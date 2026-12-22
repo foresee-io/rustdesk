@@ -574,6 +574,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             &clip,
                             clipboard::ClipboardFile::FileContentsResponse { .. }
                                 | clipboard::ClipboardFile::StreamBlock { .. }
+                                | clipboard::ClipboardFile::StreamDone { .. }
                         );
                         let msg = crate::clipboard_file::clip_2_msg(clip);
                         if is_bulk {
@@ -2902,6 +2903,16 @@ impl<T: InvokeUiSession> Remote<T> {
                         && *self.handler.server_file_transfer_enabled.read().unwrap())
             })
         {
+            // A push stream outlives the request that started it. Its credits are gated above,
+            // so stop it here too, or the sender idles until its credit timeout.
+            if self.client_conn_id != 0
+                && matches!(
+                    clip.union,
+                    Some(base::message_proto::cliprdr::Union::StreamCredit(_))
+                )
+            {
+                clipboard::stream_tx::cancel_conn(self.client_conn_id);
+            }
             return;
         }
         log::debug!("handling cliprdr msg from server peer");
@@ -2985,6 +2996,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             union: Some(
                                 base::message_proto::cliprdr::Union::FileContentsResponse(_)
                                     | base::message_proto::cliprdr::Union::StreamBlock(_)
+                                    | base::message_proto::cliprdr::Union::StreamDone(_)
                             ),
                             ..
                         }))

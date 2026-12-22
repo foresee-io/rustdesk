@@ -18,7 +18,8 @@ use std::{
 // Disconnects are already cleaned up immediately by `cancel_conn()` and `emit()` errors.
 // Keep the idle wait generous so slow-disk stalls or AV scans > 30 s do not kill live transfers.
 const IDLE_CREDIT_TIMEOUT: Duration = Duration::from_secs(300);
-const MIN_READ_CHUNK: usize = 64 * 1024;
+// Also the most a sender overshoots the credit it holds by (it reads at least this much).
+pub const MIN_READ_CHUNK: usize = 64 * 1024;
 const MAX_READ_CHUNK: usize = PIPE_STREAM_MAX_BLOCK_SIZE as usize;
 
 pub enum ResolvedStreamFile {
@@ -113,11 +114,20 @@ impl ClipStreamManager {
         ));
 
         let key = (conn_id, req.stream_id);
-        let prev = {
+        // The receiver runs one stream per connection, so a peer cannot pile up sender
+        // threads by repeating `StreamStart`: every earlier stream of this connection ends.
+        let stale: Vec<StreamTxHandle> = {
             let mut map = self.active.lock().unwrap();
-            map.insert(key, handle.clone())
+            let keys: Vec<(i32, u32)> = map
+                .keys()
+                .copied()
+                .filter(|(cid, _)| *cid == conn_id)
+                .collect();
+            let stale = keys.into_iter().filter_map(|k| map.remove(&k)).collect();
+            map.insert(key, handle.clone());
+            stale
         };
-        if let Some(old) = prev {
+        for old in stale {
             let mut st = old.0.lock().unwrap();
             st.cancelled = true;
             old.1.notify_all();
@@ -190,20 +200,22 @@ impl ClipStreamManager {
     }
 }
 
-fn wait_for_credits(handle: &StreamTxHandle) -> Option<(u64, usize)> {
+/// `Err(true)` when the receiver granted no credit within `IDLE_CREDIT_TIMEOUT`,
+/// `Err(false)` when the stream was cancelled.
+fn wait_for_credits(handle: &StreamTxHandle) -> Result<(u64, usize), bool> {
     let mut st = handle.0.lock().unwrap();
     while st.credits == 0 && !st.cancelled {
         let (guard, timeout_res) = handle.1.wait_timeout(st, IDLE_CREDIT_TIMEOUT).unwrap();
         st = guard;
-        if timeout_res.timed_out() && st.credits == 0 {
+        if timeout_res.timed_out() && st.credits == 0 && !st.cancelled {
             st.cancelled = true;
-            return None;
+            return Err(true);
         }
     }
     if st.cancelled {
-        return None;
+        return Err(false);
     }
-    Some((st.credits, st.block_size))
+    Ok((st.credits, st.block_size))
 }
 
 fn deduct_credits(handle: &StreamTxHandle, sent_raw_len: u64) -> bool {
@@ -231,7 +243,6 @@ fn run_stream_worker<F>(
     let mut cur_index = req.list_index;
     let mut cur_offset = req.offset;
     let mut blk_id: u32 = 0;
-    let mut sent_any_block = false;
     let mut audit_emitted = false;
 
     loop {
@@ -260,12 +271,15 @@ fn run_stream_worker<F>(
                 return;
             }
             ResolvedStreamFile::MustFallbackPull => {
-                let fallback_pull = !sent_any_block && cur_index == req.list_index;
+                // Always ask for pull, also after some files were pushed: the receiver
+                // switches the clipboard list to pull from its current read position,
+                // whereas a plain `StreamDone` would read as a clean end of the list and
+                // silently truncate the paste.
                 let _ = emit(ClipboardFile::StreamDone {
                     stream_id: req.stream_id,
                     list_index: cur_index,
                     error: String::new(),
-                    fallback_pull,
+                    fallback_pull: true,
                 });
                 return;
             }
@@ -350,17 +364,37 @@ fn run_stream_worker<F>(
                         return;
                     }
                     blk_id = blk_id.wrapping_add(1);
-                    sent_any_block = true;
                     cur_index = cur_index.saturating_add(1);
                     cur_offset = 0;
                     continue;
                 }
 
                 loop {
-                    let Some((credits, block_size)) = wait_for_credits(&handle) else {
-                        return;
+                    let (credits, block_size) = match wait_for_credits(&handle) {
+                        Ok(v) => v,
+                        Err(timed_out) => {
+                            if timed_out {
+                                let _ = emit(ClipboardFile::StreamDone {
+                                    stream_id: req.stream_id,
+                                    list_index: cur_index,
+                                    error: "clipboard stream: no credit from receiver".to_owned(),
+                                    fallback_pull: false,
+                                });
+                            }
+                            return;
+                        }
                     };
-                    let want = block_size.min((credits as usize).max(MIN_READ_CHUNK));
+                    // Never send past the size announced in the file list: the receiver
+                    // sizes its reads by it.
+                    let remaining = expected_size.saturating_sub(cur_offset);
+                    if remaining == 0 {
+                        cur_index = cur_index.saturating_add(1);
+                        cur_offset = 0;
+                        break;
+                    }
+                    let want = block_size
+                        .min((credits as usize).max(MIN_READ_CHUNK))
+                        .min(remaining.min(usize::MAX as u64) as usize);
                     let mut buf = vec![0u8; want];
                     let mut filled = 0usize;
                     while filled < want {
@@ -380,10 +414,15 @@ fn run_stream_worker<F>(
                         }
                     }
                     if filled == 0 {
-                        // EOF: advance to the next file in the list.
-                        cur_index = cur_index.saturating_add(1);
-                        cur_offset = 0;
-                        break;
+                        // EOF before the announced size: the file shrank after it was
+                        // listed. Report it instead of letting the paste end short.
+                        let _ = emit(ClipboardFile::StreamDone {
+                            stream_id: req.stream_id,
+                            list_index: cur_index,
+                            error: format!("file {:?} is shorter than announced", path),
+                            fallback_pull: false,
+                        });
+                        return;
                     }
                     buf.truncate(filled);
                     let chunk_offset = cur_offset;
@@ -407,7 +446,6 @@ fn run_stream_worker<F>(
                     }
                     cur_offset = cur_offset.saturating_add(raw_len as u64);
                     blk_id = blk_id.wrapping_add(1);
-                    sent_any_block = true;
                 }
             }
         }
@@ -709,6 +747,102 @@ mod tests {
             }
         }
         assert_eq!(received, data);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    fn run_one(entries: Vec<ResolvedStreamFile>, conn: i32, sid: u32) -> Vec<ClipboardFile> {
+        let (tx, rx) = mpsc::channel();
+        let mgr = Arc::new(ClipStreamManager::new());
+        mgr.start_stream(
+            conn,
+            StreamStartReq {
+                stream_id: sid,
+                list_index: 0,
+                offset: 0,
+                have_clip_data_id: true,
+                clip_data_id: 1,
+                initial_credits: 4 * 1024 * 1024,
+                block_size: 128 * 1024,
+            },
+            Arc::new(VecResolver { entries }),
+            move |msg| {
+                let _ = tx.send(msg);
+                Ok(())
+            },
+        );
+        let mut out = Vec::new();
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(m, ClipboardFile::StreamDone { .. });
+            out.push(m);
+            if done {
+                break;
+            }
+        }
+        out
+    }
+
+    fn disk(p: &PathBuf, name: &str, size: u64) -> ResolvedStreamFile {
+        ResolvedStreamFile::Disk {
+            path: p.clone(),
+            name_for_ext: name.into(),
+            expected_size: size,
+            retired_mtime: None,
+            audit_files: None,
+        }
+    }
+
+    #[test]
+    fn reports_file_shorter_than_announced() {
+        let data = vec![b'S'; 1000];
+        let p = make_tmp_file("short.bin", &data);
+        let out = run_one(vec![disk(&p, "short.bin", 5000)], 20, 30);
+        match out.last().unwrap() {
+            ClipboardFile::StreamDone { error, .. } => assert!(error.contains("shorter")),
+            other => panic!("expected error StreamDone, got {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn never_sends_past_announced_size() {
+        let data = vec![b'G'; 1000];
+        let p = make_tmp_file("grown.bin", &data);
+        let out = run_one(vec![disk(&p, "grown.bin", 600)], 21, 31);
+        let total: u32 = out
+            .iter()
+            .filter_map(|m| match m {
+                ClipboardFile::StreamBlock { raw_len, .. } => Some(*raw_len),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(total, 600);
+        match out.last().unwrap() {
+            ClipboardFile::StreamDone { error, .. } => assert!(error.is_empty()),
+            other => panic!("expected StreamDone, got {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn mid_list_virtual_entry_requests_pull() {
+        let data = vec![b'F'; 100];
+        let p = make_tmp_file("first.bin", &data);
+        let out = run_one(
+            vec![disk(&p, "first.bin", 100), ResolvedStreamFile::MustFallbackPull],
+            22,
+            32,
+        );
+        match out.last().unwrap() {
+            ClipboardFile::StreamDone {
+                fallback_pull,
+                list_index,
+                ..
+            } => {
+                assert!(*fallback_pull);
+                assert_eq!(*list_index, 1);
+            }
+            other => panic!("expected StreamDone, got {:?}", other),
+        }
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

@@ -627,7 +627,10 @@ impl crate::stream_tx::ClipFileListResolver for WindowsFileListResolver {
         list_index: u32,
         emit_audit: bool,
     ) -> crate::stream_tx::ResolvedStreamFile {
-        let mut resolved = crate::stream_tx::ResolvedStreamFile::MustFallbackPull;
+        // No context (torn down meanwhile): fail instead of asking the peer to pull from it.
+        let mut resolved = crate::stream_tx::ResolvedStreamFile::Error(
+            "clipboard context is not available".to_owned(),
+        );
         let _ = crate::ContextSend::proc(|ctx| {
             resolved = ctx.resolve_stream_file(
                 conn_id,
