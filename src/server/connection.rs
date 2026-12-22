@@ -2590,15 +2590,6 @@ impl Connection<'_> {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
         });
-        #[cfg(target_os = "windows")]
-        self.send_to_cm(ipc::Data::ClipboardFileFastPath(
-            crate::common::is_support_cliprdr_fast_path(&self.lr.version),
-        ));
-        #[cfg(feature = "unix-file-copy-paste")]
-        clipboard::set_conn_fast_path(
-            self.inner.id(),
-            crate::common::is_support_cliprdr_fast_path(&self.lr.version),
-        );
     }
 
     #[inline]
@@ -3670,6 +3661,8 @@ impl Connection<'_> {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
+                    // The peer announces in each FormatList whether it can stream the copy.
+                    let stream_flag = crate::clipboard_file::format_list_stream_flag(&clip);
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -3688,12 +3681,19 @@ impl Connection<'_> {
                     } else if let Some(clip) = msg_2_clip(clip) {
                         #[cfg(target_os = "windows")]
                         {
+                            // Same IPC order: the CM knows the flag before it sees the list.
+                            if let Some(flag) = stream_flag {
+                                self.send_to_cm(ipc::Data::ClipboardFileFastPath(flag));
+                            }
                             self.send_to_cm(ipc::Data::ClipboardFile(clip));
                         }
                         #[cfg(feature = "unix-file-copy-paste")]
                         if crate::is_support_file_copy_paste(&self.lr.version)
                             && self.file_transfer_enabled()
                         {
+                            if let Some(flag) = stream_flag {
+                                clipboard::set_conn_fast_path(self.inner.id(), flag);
+                            }
                             let mut out_msgs = vec![];
 
                             #[cfg(target_os = "macos")]
@@ -5316,9 +5316,6 @@ impl Connection<'_> {
                 {
                     self.send_to_cm(ipc::Data::ClipboardFileEnabled(
                         self.file_transfer_enabled(),
-                    ));
-                    self.send_to_cm(ipc::Data::ClipboardFileFastPath(
-                        crate::common::is_support_cliprdr_fast_path(&self.lr.version),
                     ));
                 }
                 #[cfg(feature = "unix-file-copy-paste")]

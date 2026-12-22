@@ -39,6 +39,7 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
                 union: Some(message::Union::Cliprdr(Cliprdr {
                     union: Some(cliprdr::Union::FormatList(CliprdrServerFormatList {
                         formats,
+                        stream: cfg!(any(target_os = "windows", feature = "unix-file-copy-paste")),
                         ..Default::default()
                     })),
                     ..Default::default()
@@ -386,6 +387,15 @@ pub fn clear_file_size_flags_for_old_peer(clip: ClipboardFile, peer_version: i64
     }
 }
 
+/// The stream capability announced by the source in a FormatList; None for other messages.
+/// The receiver selects the transfer path of this copy with it.
+pub fn format_list_stream_flag(msg: &Cliprdr) -> Option<bool> {
+    match &msg.union {
+        Some(cliprdr::Union::FormatList(list)) => Some(list.stream),
+        _ => None,
+    }
+}
+
 pub fn is_file_data_request(msg: &Cliprdr) -> bool {
     matches!(
         msg.union,
@@ -697,6 +707,33 @@ mod tests {
             Some(message::Union::Cliprdr(msg)) => is_file_data_request(&msg),
             _ => false,
         }
+    }
+
+    #[test]
+    fn test_format_list_stream_flag() {
+        use hbb_common::protobuf::Message as _;
+        // A FormatList from a peer that predates the field decodes to false.
+        let old = CliprdrServerFormatList {
+            formats: vec![CliprdrFormat::new()],
+            ..Default::default()
+        };
+        let bytes = old.write_to_bytes().unwrap();
+        let decoded = CliprdrServerFormatList::parse_from_bytes(&bytes).unwrap();
+        assert!(!decoded.stream);
+        let mut msg = Cliprdr::new();
+        msg.union = Some(cliprdr::Union::FormatList(decoded));
+        assert_eq!(format_list_stream_flag(&msg), Some(false));
+
+        // The flag survives encoding and decoding.
+        let mut with_stream = CliprdrServerFormatList::new();
+        with_stream.stream = true;
+        let bytes = with_stream.write_to_bytes().unwrap();
+        let decoded = CliprdrServerFormatList::parse_from_bytes(&bytes).unwrap();
+        msg.union = Some(cliprdr::Union::FormatList(decoded));
+        assert_eq!(format_list_stream_flag(&msg), Some(true));
+
+        // Only a FormatList carries it.
+        assert_eq!(format_list_stream_flag(&Cliprdr::new()), None);
     }
 
     #[test]

@@ -290,19 +290,28 @@ pub fn remove_channel_by_conn_id(conn_id: i32) {
     }
 }
 
+/// Records whether the source announced push streams in its latest `FormatList`. Called for
+/// every received `FormatList`: a stream of the previous list is stale (its file list is
+/// gone) and is ended here, so it never outlives the flag it was started under.
 pub fn set_conn_fast_path(conn_id: i32, enabled: bool) {
-    let mut lock = VEC_MSG_CHANNEL.write().unwrap();
-    if let Some(msg_channel) = lock.iter_mut().find(|x| x.conn_id == conn_id) {
-        msg_channel.fast_path = enabled;
-    } else if enabled {
-        let (sender, receiver) = unbounded_channel();
-        lock.push(MsgChannel {
-            peer_id: String::new(),
-            conn_id,
-            fast_path: true,
-            sender,
-            receiver: Arc::new(TokioMutex::new(receiver)),
-        });
+    {
+        let mut lock = VEC_MSG_CHANNEL.write().unwrap();
+        if let Some(msg_channel) = lock.iter_mut().find(|x| x.conn_id == conn_id) {
+            msg_channel.fast_path = enabled;
+        } else if enabled {
+            let (sender, receiver) = unbounded_channel();
+            lock.push(MsgChannel {
+                peer_id: String::new(),
+                conn_id,
+                fast_path: true,
+                sender,
+                receiver: Arc::new(TokioMutex::new(receiver)),
+            });
+        }
+    }
+    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+    if let Some(stream_id) = stream_rx::abort_stream(conn_id) {
+        let _ = send_data(conn_id, ClipboardFile::StreamCancel { stream_id });
     }
 }
 

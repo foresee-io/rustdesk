@@ -1838,17 +1838,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         self.handler.handle_peer_info(pi);
-                        // Skip when this session has no clipboard channel (non-default
-                        // handlers), or set_conn_fast_path would create an orphan stub.
-                        #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-                        if self.client_conn_id != 0 {
-                            clipboard::set_conn_fast_path(
-                                self.client_conn_id,
-                                crate::is_support_cliprdr_fast_path!(
-                                    self.handler.lc.read().unwrap().version
-                                ),
-                            );
-                        }
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2922,6 +2911,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 != clipboard::get_client_conn_id(&crate::flutter::get_cur_peer_id()).unwrap_or(0)
             {
                 return;
+            }
+        }
+
+        // The source announces per copy whether it serves the files as a stream; a FormatList
+        // without the flag (older peer) selects the pull path and drops any previous stream path.
+        // Skip when this session has no clipboard channel (non-default handlers), or
+        // set_conn_fast_path would create an orphan stub.
+        if self.client_conn_id != 0 {
+            if let Some(stream) = crate::clipboard_file::format_list_stream_flag(&clip) {
+                clipboard::set_conn_fast_path(self.client_conn_id, stream);
             }
         }
 

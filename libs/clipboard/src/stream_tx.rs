@@ -135,9 +135,14 @@ impl ClipStreamManager {
 
         let manager = Arc::clone(self);
         let worker_handle = handle.clone();
+        let emit = Arc::new(emit);
+        let worker_emit = Arc::clone(&emit);
+        let stream_id = req.stream_id;
         let thread_name = format!("clip-tx-{}-{}", conn_id, req.stream_id);
         let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-            run_stream_worker(conn_id, req, worker_handle.clone(), resolver, emit);
+            run_stream_worker(conn_id, req, worker_handle.clone(), resolver, |m| {
+                worker_emit(m)
+            });
             let mut map = manager.active.lock().unwrap();
             if let Some(cur) = map.get(&key) {
                 if Arc::ptr_eq(cur, &worker_handle) {
@@ -146,6 +151,13 @@ impl ClipStreamManager {
             }
         });
         if spawn_res.is_err() {
+            // Never leave the receiver waiting for a stream that will not come.
+            let _ = emit(ClipboardFile::StreamDone {
+                stream_id,
+                list_index: 0,
+                error: "clipboard stream: cannot start sender".to_owned(),
+                fallback_pull: false,
+            });
             let mut map = self.active.lock().unwrap();
             if let Some(cur) = map.get(&key) {
                 if Arc::ptr_eq(cur, &handle) {

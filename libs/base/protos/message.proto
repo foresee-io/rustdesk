@@ -526,6 +526,8 @@ message CliprdrFormat {
 
 message CliprdrServerFormatList {
   repeated CliprdrFormat formats = 2;
+  // The sender can serve the copied files as a credit-driven stream. Absent (old peers) means pull.
+  bool stream = 3;
 }
 
 message CliprdrServerFormatListResponse {

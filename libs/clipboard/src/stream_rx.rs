@@ -1,7 +1,7 @@
 //! Platform-independent unified receiver / read-ahead engine for clipboard file streams.
 //!
 //! Uses credit-driven push streaming (`CliprdrStreamStart` / `Credit` / `Cancel` /
-//! `StreamBlock` / `StreamDone`) by default for peers >= `MIN_VER_CLIPRDR_FAST_PATH`.
+//! `StreamBlock` / `StreamDone`) when the source announced it in its latest `FormatList` (`set_conn_fast_path`).
 //! When the sender signals `fallback_pull = true` (e.g., Windows OLE virtual stream),
 //! transparently falls back to pipelined `FileContentsRequest` / `FileContentsResponse`
 //! driven by the same `AdaptivePipeCtrl`.
@@ -840,6 +840,15 @@ impl ClipStreamReceiver {
         true
     }
 
+    pub fn abort_stream(&self, conn_id: i32) -> Option<u32> {
+        let entry = self.get_conn(conn_id)?;
+        let mut st = entry.0.lock().unwrap();
+        let stream_id = st.active.then_some(st.stream_id);
+        st.reset_push();
+        entry.1.notify_all();
+        stream_id
+    }
+
     pub fn cancel_conn(&self, conn_id: i32) {
         let entry = self.conns.lock().unwrap().remove(&conn_id);
         if let Some(e) = entry {
@@ -871,6 +880,12 @@ pub fn global() -> Arc<ClipStreamReceiver> {
 
 pub fn cancel_conn(conn_id: i32) {
     GLOBAL_RX.cancel_conn(conn_id);
+}
+
+/// Ends the push stream of `conn_id` (a new file list or a dropped capability made it
+/// stale) and returns its id so the caller can tell the source. Blocked readers fail.
+pub fn abort_stream(conn_id: i32) -> Option<u32> {
+    GLOBAL_RX.abort_stream(conn_id)
 }
 
 pub fn reset_all() {
@@ -1292,5 +1307,30 @@ mod tests {
         assert!(sent
             .iter()
             .any(|m| matches!(m, ClipboardFile::FileContentsRequest { .. })));
+    }
+
+    #[test]
+    fn abort_stream_fails_blocked_reader_and_reports_id() {
+        let rx = Arc::new(ClipStreamReceiver::new());
+        let rx_reader = Arc::clone(&rx);
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            rx_reader.read(
+                96,
+                9,
+                0,
+                0,
+                1024 * 1024,
+                &mut buf,
+                Duration::from_secs(30),
+                &|| false,
+                &|_| Ok(()),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let sid = rx.abort_stream(96);
+        assert!(sid.is_some());
+        assert_eq!(reader.join().unwrap(), Err(RxError::Failed));
+        assert_eq!(rx.abort_stream(96), None);
     }
 }
