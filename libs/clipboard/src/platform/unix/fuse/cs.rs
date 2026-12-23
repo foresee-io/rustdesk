@@ -35,6 +35,7 @@ use hbb_common::log;
 use parking_lot::{Condvar, Mutex};
 
 use crate::{
+    is_conn_push_stream,
     platform::unix::{
         filetype::{FileDescription, FileType, Inode, MAX_NAME_LEN, PERM_RWX},
         BLOCK_SIZE,
@@ -444,7 +445,46 @@ impl fuser::Filesystem for FuseServer {
             return;
         }
 
-        let bytes = match self.read_node(entry, offset, size) {
+        let result = if is_conn_push_stream(entry.conn_id) && entry.attributes.size > 0 {
+            if offset < 0 {
+                reply.error(libc::EINVAL);
+                return;
+            }
+            let off_u64 = offset as u64;
+            if off_u64 >= entry.attributes.size || size == 0 {
+                Ok(Vec::new())
+            } else {
+                let want = (size as u64).min(entry.attributes.size - off_u64) as usize;
+                let mut buf = vec![0u8; want];
+                let conn_id = entry.conn_id;
+                match crate::stream_rx::global().read(
+                    conn_id,
+                    entry.clip_data_id,
+                    entry.index as u32,
+                    off_u64,
+                    entry.attributes.size,
+                    &mut buf,
+                    self.timeout,
+                    &|| false,
+                    &|msg| send_data(conn_id, msg),
+                ) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok(buf)
+                    }
+                    Err(crate::stream_rx::RxError::FallbackPull) => {
+                        self.read_node(entry, offset, size)
+                    }
+                    Err(e) => Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("clipboard stream read failed: {:?}", e),
+                    )),
+                }
+            }
+        } else {
+            self.read_node(entry, offset, size)
+        };
+        let bytes = match result {
             Ok(b) => b,
             Err(e) => {
                 log::error!("failed to read entry: {:?}", e);
@@ -477,6 +517,15 @@ impl fuser::Filesystem for FuseServer {
             reply.error(libc::EBADF);
             log::error!("fuse: release: entry has no such handler");
             return;
+        }
+        if is_conn_push_stream(entry.conn_id)
+            && entry.file_handlers.handlers.lock().is_empty()
+        {
+            crate::stream_rx::cancel_reader(
+                entry.conn_id,
+                entry.clip_data_id,
+                entry.index as u32,
+            );
         }
         reply.ok();
     }

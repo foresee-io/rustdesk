@@ -60,6 +60,12 @@
 /* Largest range served in one request, here and by the unix file server (MAX_RANGE_READ in
  * serv_files.rs). Larger IStream reads are split into requests of this size. */
 #define WF_CLIPRDR_MAX_RANGE_READ (16u * 1024u * 1024u)
+extern BOOL wf_cliprdr_is_push_stream_conn(UINT32 connID);
+extern int wf_cliprdr_rx_read(UINT32 connID, UINT32 clipDataId, ULONG listIndex, UINT64 offset,
+							  UINT64 fileSize, BYTE *pv, ULONG cb, UINT32 timeoutMs,
+							  volatile BOOL *isStopped, ULONG *pcbRead);
+extern void wf_cliprdr_rx_reset_all(void);
+extern void wf_cliprdr_rx_cancel_reader(UINT32 connID, UINT32 clipDataId, ULONG listIndex);
 static const WCHAR WF_CLIPRDR_SUPERSCRIPT_DIGITS[] = L"\x00B9\x00B2\x00B3";
 static const WCHAR WF_CLIPRDR_INVALID_FILE_NAME_CHARS[] = L"<>:\"|?*";
 
@@ -380,6 +386,7 @@ struct _CliprdrStream
 	UINT32 m_connID;
 	UINT32 m_streamId;   // unique CLIPRDR streamId; avoids leaking a heap pointer
 	UINT32 m_clipDataId; // id of the file list this stream was created from
+	BOOL m_pushStreamDisabled;
 };
 typedef struct _CliprdrStream CliprdrStream;
 
@@ -467,6 +474,7 @@ struct wf_clipboard
 	FILEDESCRIPTORW **fileDescriptor;
 	DWORD file_list_seq;   // clipboard sequence number the file list was read at
 	UINT32 file_list_id;   // wf_cliprdr_file_list_id() of the file list, 0 while none is valid
+	int file_list_is_ole_istream; // -1 unknown, 0 disk files, 1 OLE stream
 	wfServedFileList served_file_lists[WF_CLIPRDR_SERVED_FILE_LISTS];
 	UINT64 served_file_list_seq;
 
@@ -595,6 +603,47 @@ static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULO
 
 	if (instance->m_lOffset.QuadPart >= instance->m_lSize.QuadPart)
 		return S_FALSE;
+
+	if (wf_cliprdr_is_push_stream_conn(instance->m_connID) &&
+		!instance->m_pushStreamDisabled && instance->m_lSize.QuadPart > 0)
+	{
+		ULONG n_read = 0;
+		UINT32 timeout_ms = clipboard->context ? clipboard->context->ResponseWaitTimeoutSecs * 1000u : 30000u;
+		int rx_rc = wf_cliprdr_rx_read(instance->m_connID, instance->m_clipDataId, instance->m_lIndex,
+									   (UINT64)instance->m_lOffset.QuadPart,
+									   (UINT64)instance->m_lSize.QuadPart, (BYTE *)pv, cb, timeout_ms,
+									   NULL, &n_read);
+		*pcbRead = n_read;
+		if (rx_rc == 1)
+		{
+			wf_do_empty_cliprdr(clipboard, 0);
+			return E_FAIL;
+		}
+		if (rx_rc == 2)
+		{
+			if (clipboard->context && clipboard->context->NotifyClipboardMsg)
+			{
+				NOTIFICATION_MESSAGE msg;
+				msg.type = 2;
+				msg.msg = "clipboard_wait_response_timeout_tip";
+				msg.details = NULL;
+				clipboard->context->NotifyClipboardMsg(instance->m_connID, &msg);
+			}
+			return E_FAIL;
+		}
+		if (rx_rc == 3)
+			instance->m_pushStreamDisabled = TRUE;
+		else
+		{
+			if (rx_rc != 0)
+				return E_FAIL;
+			instance->m_lOffset.QuadPart += n_read;
+			return n_read < cb ? S_FALSE : S_OK;
+		}
+	}
+
+	if (cb == 0)
+		return S_OK;
 
 	if (cb > WF_CLIPRDR_MAX_RANGE_READ)
 		return wf_cliprdr_stream_read_split(This, (BYTE *)pv, cb, pcbRead);
@@ -851,6 +900,7 @@ static CliprdrStream *CliprdrStream_New(UINT32 connID, ULONG index, void *pData,
 			instance->m_connID = connID;
 			instance->m_streamId = (UINT32)InterlockedIncrement(&clipboard->req_f_stream_id_seq);
 			instance->m_clipDataId = clipDataId;
+			instance->m_pushStreamDisabled = FALSE;
 
 			if (instance->m_Dsc.dwFlags & FD_ATTRIBUTES)
 			{
@@ -908,6 +958,12 @@ void CliprdrStream_Delete(CliprdrStream *instance)
 {
 	if (instance)
 	{
+		if (!instance->m_pushStreamDisabled && instance->m_lSize.QuadPart > 0 &&
+			instance->m_lOffset.QuadPart < instance->m_lSize.QuadPart &&
+			wf_cliprdr_is_push_stream_conn(instance->m_connID))
+		{
+			wf_cliprdr_rx_cancel_reader(instance->m_connID, instance->m_clipDataId, instance->m_lIndex);
+		}
 		free(instance->iStream.lpVtbl);
 		instance->iStream.lpVtbl = NULL;
 		free(instance);
@@ -2477,6 +2533,7 @@ static void clear_file_array(wfClipboard *clipboard)
 	clipboard->file_array_size = 0;
 	clipboard->nFiles = 0;
 	clipboard->first_file_index = (size_t)-1;
+	clipboard->file_list_is_ole_istream = -1;
 }
 
 static BOOL wf_cliprdr_get_file_contents(WCHAR *file_name, BYTE *buffer, LONG positionLow,
@@ -2492,7 +2549,8 @@ static BOOL wf_cliprdr_get_file_contents(WCHAR *file_name, BYTE *buffer, LONG po
 		return FALSE;
 	}
 
-	hFile = CreateFileW(file_name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+	hFile = CreateFileW(file_name, GENERIC_READ,
+						FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
 						FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, NULL);
 
 	if (hFile == INVALID_HANDLE_VALUE)
@@ -3415,6 +3473,7 @@ wf_cliprdr_server_format_data_request(CliprdrClientContext *context,
 		FILEGROUPDESCRIPTORW *groupDsc;
 		clipboard->file_list_seq = GetClipboardSequenceNumber();
 		clipboard->file_list_id = 0;
+		clipboard->file_list_is_ole_istream = -1;
 		result = OleGetClipboard(&dataObj);
 
 		if (FAILED(result))
@@ -3822,7 +3881,9 @@ wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
 		cbRequested = fileContentsRequest->dwFlags == FILECONTENTS_SIZE
 						  ? sizeof(UINT64)
 						  : fileContentsRequest->cbRequested;
-		pData = (BYTE *)calloc(1, cbRequested);
+		pData = (BYTE *)malloc(cbRequested ? cbRequested : 1);
+		if (pData && fileContentsRequest->dwFlags == FILECONTENTS_SIZE)
+			ZeroMemory(pData, cbRequested);
 		if (pData && wf_cliprdr_read_served_file_list(clipboard, fileContentsRequest, pData,
 													  cbRequested, &uSize))
 			rc = CHANNEL_RC_OK;
@@ -3833,30 +3894,18 @@ wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
 	if (fileContentsRequest->dwFlags == FILECONTENTS_SIZE)
 		cbRequested = sizeof(UINT64);
 
-	pData = (BYTE *)calloc(1, cbRequested);
+	pData = (BYTE *)malloc(cbRequested ? cbRequested : 1);
 
 	if (!pData)
 	{
 		rc = ERROR_INTERNAL_ERROR;
 		goto exit;
 	}
-
-	hRet = OleGetClipboard(&pDataObj);
-
-	if (FAILED(hRet))
-	{
-		printf("filecontents: get ole clipboard failed.\n");
-		rc = ERROR_INTERNAL_ERROR;
-		goto exit;
-	}
+	if (fileContentsRequest->dwFlags == FILECONTENTS_SIZE)
+		ZeroMemory(pData, cbRequested);
 
 	ZeroMemory(&vFormatEtc, sizeof(FORMATETC));
 	ZeroMemory(&vStgMedium, sizeof(STGMEDIUM));
-	vFormatEtc.cfFormat = RegisterClipboardFormat(CFSTR_FILECONTENTS);
-	vFormatEtc.tymed = TYMED_ISTREAM;
-	vFormatEtc.dwAspect = 1;
-	vFormatEtc.lindex = fileContentsRequest->listIndex;
-	vFormatEtc.ptd = NULL;
 
 	if (GetClipboardSequenceNumber() != clipboard->file_list_seq)
 	{
@@ -3864,46 +3913,77 @@ wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
 		// belongs to the new copy, so reading it would splice another file into this one.
 		bIsStreamFile = FALSE;
 	}
-	else if ((uStreamIdStc != fileContentsRequest->streamId) ||
-		(uConnIdStc != fileContentsRequest->connID) || !pStreamStc)
+	else if (clipboard->file_list_is_ole_istream == 0 ||
+			 (fileContentsRequest->listIndex < clipboard->nFiles &&
+			  clipboard->file_names &&
+			  clipboard->file_names[fileContentsRequest->listIndex]))
 	{
-		LPENUMFORMATETC pEnumFormatEtc;
-		ULONG CeltFetched;
-		FORMATETC vFormatEtc2;
+		// Regular disk files obtained from CF_HDROP: read directly via the cached
+		// file handle rather than per-chunk OLE IStream RPC. Explorer advertises
+		// CFSTR_FILECONTENTS on lindex=0 for single files, which would otherwise
+		// bypass wf_cliprdr_read_file_cached on every chunk.
+		clipboard->file_list_is_ole_istream = 0;
+		bIsStreamFile = FALSE;
+	}
+	else
+	{
+		hRet = OleGetClipboard(&pDataObj);
 
-		if (pStreamStc)
+		if (FAILED(hRet))
 		{
-			IStream_Release(pStreamStc);
-			pStreamStc = NULL;
+			printf("filecontents: get ole clipboard failed.\n");
+			rc = ERROR_INTERNAL_ERROR;
+			goto exit;
 		}
 
-		bIsStreamFile = FALSE;
-		hRet = IDataObject_EnumFormatEtc(pDataObj, DATADIR_GET, &pEnumFormatEtc);
+		vFormatEtc.cfFormat = RegisterClipboardFormat(CFSTR_FILECONTENTS);
+		vFormatEtc.tymed = TYMED_ISTREAM;
+		vFormatEtc.dwAspect = 1;
+		vFormatEtc.lindex = fileContentsRequest->listIndex;
+		vFormatEtc.ptd = NULL;
 
-		if (hRet == S_OK)
+		if ((uStreamIdStc != fileContentsRequest->streamId) ||
+			(uConnIdStc != fileContentsRequest->connID) || !pStreamStc)
 		{
-			do
+			LPENUMFORMATETC pEnumFormatEtc;
+			ULONG CeltFetched;
+			FORMATETC vFormatEtc2;
+
+			if (pStreamStc)
 			{
-				hRet = IEnumFORMATETC_Next(pEnumFormatEtc, 1, &vFormatEtc2, &CeltFetched);
+				IStream_Release(pStreamStc);
+				pStreamStc = NULL;
+			}
 
-				if (hRet == S_OK)
+			bIsStreamFile = FALSE;
+			hRet = IDataObject_EnumFormatEtc(pDataObj, DATADIR_GET, &pEnumFormatEtc);
+
+			if (hRet == S_OK)
+			{
+				do
 				{
-					if (vFormatEtc2.cfFormat == RegisterClipboardFormat(CFSTR_FILECONTENTS))
+					hRet = IEnumFORMATETC_Next(pEnumFormatEtc, 1, &vFormatEtc2, &CeltFetched);
+
+					if (hRet == S_OK)
 					{
-						hRet = IDataObject_GetData(pDataObj, &vFormatEtc, &vStgMedium);
-
-						if (hRet == S_OK)
+						if (vFormatEtc2.cfFormat == vFormatEtc.cfFormat)
 						{
-							pStreamStc = vStgMedium.pstm;
-							uStreamIdStc = fileContentsRequest->streamId;
-							uConnIdStc = fileContentsRequest->connID;
-							bIsStreamFile = TRUE;
-						}
+							hRet = IDataObject_GetData(pDataObj, &vFormatEtc, &vStgMedium);
 
-						break;
+							if (hRet == S_OK)
+							{
+								pStreamStc = vStgMedium.pstm;
+								uStreamIdStc = fileContentsRequest->streamId;
+								uConnIdStc = fileContentsRequest->connID;
+								bIsStreamFile = TRUE;
+							}
+
+							break;
+						}
 					}
-				}
-			} while (hRet == S_OK);
+				} while (hRet == S_OK);
+			}
+			clipboard->file_list_is_ole_istream = bIsStreamFile ? 1 : 0;
 		}
 	}
 
@@ -4204,6 +4284,7 @@ BOOL wf_cliprdr_init(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 	if (!(clipboard->req_fevent = CreateEvent(NULL, TRUE, FALSE, NULL)))
 		goto error;
 	clipboard->req_f_received = FALSE;
+	clipboard->file_list_is_ole_istream = -1;
 
 	if (!(clipboard->thread = CreateThread(NULL, 0, cliprdr_thread_func, clipboard, 0, NULL)))
 		goto error;
@@ -4276,6 +4357,8 @@ BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 
 	if (clipboard->req_fevent)
 		CloseHandle(clipboard->req_fevent);
+
+	wf_cliprdr_rx_reset_all();
 
 	clear_file_array(clipboard);
 	wf_cliprdr_forget_served_file_lists(clipboard);
@@ -4423,4 +4506,97 @@ static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard_ctx, UINT32 connID)
 		return FALSE;
 	}
 	return wf_empty_clipboard_on_sta(clipboard_ctx, (IDataObject *)instance);
+}
+
+/* Resolve a file entry for the shared Rust push-stream sender (stream_tx.rs).
+ * Threading: like every other server_* entry point it is only called with the ContextSend mutex
+ * held, the same one that serializes the callers replacing the file list, so it never runs
+ * concurrently with them. It copies the path out; the file is read without holding the lock.
+ * Return codes:
+ *   0 = Disk file (pathBuf / outSize / outMtime / outIsRetired filled)
+ *   1 = Directory (skip and advance)
+ *   2 = FallbackPull (OLE virtual stream or non-disk source)
+ *   3 = EndOfList
+ *  -1 = Error (forbidden or unknown retired list)
+ */
+int wf_cliprdr_resolve_file_for_stream(CliprdrClientContext *context, UINT32 connID,
+									   BOOL haveClipDataId, UINT32 clipDataId, ULONG listIndex,
+									   WCHAR *pathBuf, size_t pathBufCap, UINT64 *outSize,
+									   FILETIME *outMtime, BOOL *outIsRetired, BOOL emitAudit)
+{
+	wfClipboard *cb;
+	const WCHAR *src_path = NULL;
+	const FILEDESCRIPTORW *fd = NULL;
+	BOOL is_retired = FALSE;
+	size_t len;
+
+	if (!context || !context->Custom || !pathBuf || pathBufCap == 0 || !outSize || !outMtime ||
+		!outIsRetired)
+		return -1;
+
+	cb = (wfClipboard *)context->Custom;
+	*outSize = 0;
+	*outMtime = (FILETIME){ 0, 0 };
+	*outIsRetired = FALSE;
+
+	if (is_set_by_instance(cb) || is_file_descriptor_from_remote())
+		return -1;
+
+	if (haveClipDataId && clipDataId != cb->file_list_id)
+	{
+		wfServedFileList *list = NULL;
+		size_t i;
+		for (i = 0; i < WF_CLIPRDR_SERVED_FILE_LISTS; i++)
+		{
+			if (cb->served_file_lists[i].file_names &&
+				cb->served_file_lists[i].id == clipDataId &&
+				wf_cliprdr_served_to(&cb->served_file_lists[i], connID))
+			{
+				list = &cb->served_file_lists[i];
+				break;
+			}
+		}
+		if (!list)
+			return -1;
+		if (listIndex >= list->nFiles)
+			return 3;
+		fd = &((const FILEGROUPDESCRIPTORW *)list->descriptors)->fgd[listIndex];
+		if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			return 1;
+		src_path = list->file_names[listIndex];
+		*outSize = list->file_sizes[listIndex];
+		if (fd->dwFlags & FD_WRITESTIME)
+			*outMtime = fd->ftLastWriteTime;
+		is_retired = TRUE;
+		if (emitAudit && listIndex == (ULONG)list->first_file_index && context->HandleClipboardFiles)
+			context->HandleClipboardFiles(connID, list->nFiles, list->file_names);
+	}
+	else
+	{
+		if (cb->file_list_is_ole_istream == 1)
+			return 2;
+		if (listIndex >= cb->nFiles)
+			return 3;
+		if (!cb->file_names || !cb->file_names[listIndex] || !cb->fileDescriptor ||
+			!cb->fileDescriptor[listIndex])
+			return 2;
+		fd = cb->fileDescriptor[listIndex];
+		if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			return 1;
+		src_path = cb->file_names[listIndex];
+		*outSize = ((UINT64)fd->nFileSizeHigh << 32) | fd->nFileSizeLow;
+		if (fd->dwFlags & FD_WRITESTIME)
+			*outMtime = fd->ftLastWriteTime;
+		if (emitAudit && listIndex == (ULONG)cb->first_file_index && context->HandleClipboardFiles)
+			context->HandleClipboardFiles(connID, cb->nFiles, cb->file_names);
+	}
+
+	if (!src_path)
+		return 2;
+	len = wcslen(src_path);
+	if (len + 1 > pathBufCap)
+		return -1;
+	CopyMemory(pathBuf, src_path, (len + 1) * sizeof(WCHAR));
+	*outIsRetired = is_retired;
+	return 0;
 }

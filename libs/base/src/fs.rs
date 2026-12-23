@@ -516,11 +516,75 @@ fn get_ext(name: &str) -> &str {
     ""
 }
 
+pub const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
+
 #[inline]
-fn is_compressed_file(name: &str) -> bool {
+pub fn is_compressed_file(name: &str) -> bool {
     let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "png", "jpg"];
     let ext = get_ext(name);
     compressed_exts.iter().any(|x| ext.eq_ignore_ascii_case(x))
+}
+
+/// Compress a non-empty payload for a file when its extension is not already compressed
+/// and compression reduces its size. Returns `(payload, compressed)`.
+pub fn encode_block_payload(mut buf: Vec<u8>, file_name: &str) -> (Vec<u8>, bool) {
+    if !buf.is_empty() && !is_compressed_file(file_name) {
+        let tmp = compress(&buf);
+        if !tmp.is_empty() && tmp.len() < buf.len() {
+            buf = tmp;
+            return (buf, true);
+        }
+    }
+    (buf, false)
+}
+
+/// Decode a block payload produced by `encode_block_payload`, refusing to expand past `expected_len`.
+pub fn decode_block_payload(
+    data: &[u8],
+    compressed: bool,
+    expected_len: usize,
+) -> ResultType<Vec<u8>> {
+    if expected_len == 0 || data.is_empty() {
+        bail!("Empty file block payload");
+    }
+    if !compressed {
+        if data.len() != expected_len {
+            bail!("Uncompressed file block size mismatch");
+        }
+        return Ok(data.to_vec());
+    }
+    use std::io::Read as _;
+    let decoder = zstd::Decoder::new(data)?;
+    let mut limited = decoder.take(expected_len as u64 + 1);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out)?;
+    if out.len() != expected_len {
+        bail!("Decompressed file block size mismatch");
+    }
+    Ok(out)
+}
+
+/// Open a file for sequential reading with shared access on Windows so files held open
+/// by other applications remain readable.
+pub fn open_file_for_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x00000001;
+        const FILE_SHARE_WRITE: u32 = 0x00000002;
+        const FILE_SHARE_DELETE: u32 = 0x00000004;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x08000000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+    }
 }
 
 pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
@@ -1830,6 +1894,22 @@ pub fn serialize_transfer_job(job: &TransferJob, done: bool, cancel: bool, error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_payload_roundtrip_and_limit() {
+        let raw = vec![b'a'; 64 * 1024];
+        let (data, compressed) = encode_block_payload(raw.clone(), "a.txt");
+        assert!(compressed);
+        assert_eq!(decode_block_payload(&data, true, raw.len()).unwrap(), raw);
+        assert!(decode_block_payload(&data, true, raw.len() - 1).is_err());
+        let bomb = compress(&vec![0u8; 4 * 1024 * 1024]);
+        assert!(decode_block_payload(&bomb, true, 64 * 1024).is_err());
+        let zip = vec![1u8, 2, 3];
+        let (data, compressed) = encode_block_payload(zip.clone(), "a.zip");
+        assert!(!compressed);
+        assert_eq!(decode_block_payload(&data, false, zip.len()).unwrap(), zip);
+        assert!(decode_block_payload(&[], false, 0).is_err());
+    }
 
     struct TestTempDir {
         path: PathBuf,

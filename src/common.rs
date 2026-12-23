@@ -188,6 +188,56 @@ pub fn is_support_file_copy_paste_num(ver: i64) -> bool {
     ver >= hbb_common::get_version_number("1.3.8")
 }
 
+/// Upper bound on how long the head of the clipboard bulk queue may be held back
+/// behind video/UI traffic. Once starved, `pop_front` keeps the same `since` so the
+/// backlog (bounded by the push credit window) drains instead of yielding again.
+pub const CLIP_BULK_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Shared bulk-message send queue used by both server (`connection.rs`) and
+/// client (`io_loop.rs`) so large clipboard payloads yield to video/UI traffic
+/// without starving past `CLIP_BULK_MAX_DELAY`.
+#[derive(Default)]
+pub struct BulkSendQueue {
+    queue: std::collections::VecDeque<Message>,
+    since: Option<std::time::Instant>,
+}
+
+impl BulkSendQueue {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn push(&mut self, msg: Message) {
+        if self.queue.is_empty() {
+            self.since = Some(std::time::Instant::now());
+        }
+        self.queue.push_back(msg);
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    #[inline]
+    pub fn is_starving(&self) -> bool {
+        self.since
+            .map(|t| t.elapsed() >= CLIP_BULK_MAX_DELAY)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<Message> {
+        let msg = self.queue.pop_front();
+        if self.queue.is_empty() {
+            self.since = None;
+        }
+        msg
+    }
+}
+
 pub fn is_support_remote_print(ver: &str) -> bool {
     hbb_common::get_version_number(ver) >= hbb_common::get_version_number("1.3.9")
 }
@@ -3697,5 +3747,38 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn test_bulk_send_queue() {
+        let mut q = BulkSendQueue::new();
+        assert!(q.is_empty());
+        assert!(!q.is_starving());
+        assert!(q.pop_front().is_none());
+
+        q.push(Message::new());
+        assert!(!q.is_empty());
+        assert!(!q.is_starving());
+        q.push(Message::new());
+        assert!(q.pop_front().is_some());
+        assert!(!q.is_empty());
+        assert!(q.pop_front().is_some());
+        assert!(q.is_empty());
+        assert!(!q.is_starving());
+    }
+
+    #[test]
+    fn test_bulk_send_queue_starving_drains_backlog() {
+        let mut q = BulkSendQueue::new();
+        q.push(Message::new());
+        q.push(Message::new());
+        std::thread::sleep(CLIP_BULK_MAX_DELAY + std::time::Duration::from_millis(20));
+        assert!(q.is_starving());
+        assert!(q.pop_front().is_some());
+        assert!(q.is_starving());
+        assert!(q.pop_front().is_some());
+        assert!(!q.is_starving());
+        q.push(Message::new());
+        assert!(!q.is_starving());
     }
 }

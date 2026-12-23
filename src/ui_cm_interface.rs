@@ -560,7 +560,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             log::info!("cm ipc connection closed: {}", err);
                             break;
                         }
-                        Ok(Some(data)) => {
+                        Ok(Some(mut data)) => {
+                            if let Err(err) = self.stream.read_data(&mut data).await {
+                                log::info!("cm ipc connection closed: {}", err);
+                                break;
+                            }
                             match data {
                                 Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch} => {
                                     log::debug!("conn_id: {}", id);
@@ -642,9 +646,15 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     let is_clipboard_enabled = ContextSend::is_enabled();
                                     let file_transfer_enabled = self.file_transfer_enabled;
                                     let stop = !is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled);
-                                    log::debug!(
-                                        "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
-                                        stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled);
+                                    if !matches!(
+                                        _clip,
+                                        clipboard::ClipboardFile::StreamBlock { .. }
+                                            | clipboard::ClipboardFile::StreamCredit { .. }
+                                    ) {
+                                        log::debug!(
+                                            "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
+                                            stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled);
+                                    }
                                     if stop {
                                         ContextSend::set_is_stopped();
                                     } else {
@@ -663,7 +673,15 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     #[cfg(target_os = "windows")]
                                     {
                                         self.file_transfer_enabled_peer = _enabled;
+                                        if !_enabled {
+                                            clipboard::set_conn_push_stream(self.conn_id, false);
+                                            clipboard::stream_tx::cancel_conn(self.conn_id);
+                                        }
                                     }
+                                }
+                                #[cfg(target_os = "windows")]
+                                Data::ClipboardFilePushStream(enabled) => {
+                                    clipboard::set_conn_push_stream(self.conn_id, enabled);
                                 }
                                 Data::Theme(dark) => {
                                     self.cm.change_theme(dark);
@@ -731,7 +749,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         _ => {}
                     }
                 }
-                Some(data) = self.rx.recv() => {
+                Some(mut data) = self.rx.recv() => {
                     // For FileBlockFromCM, data is sent separately via send_raw (data field has #[serde(skip)]).
                     // This avoids JSON encoding overhead for large binary data.
                     // This mirrors the WriteBlock pattern in start_ipc (see rx_to_cm handler).
@@ -757,7 +775,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         continue;
                     }
-                    if let Err(e) = self.stream.send(&data).await {
+                    if let Err(e) = self.stream.send_data(&mut data).await {
                         log::error!("error encountered in IPC task, quitting: {}", e);
                         break;
                     }
@@ -766,6 +784,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             #[cfg(target_os = "windows")]
                             if _name == "file" {
                                 self.file_transfer_enabled = *_enabled;
+                                if !*_enabled {
+                                    clipboard::set_conn_push_stream(self.conn_id, false);
+                                    clipboard::stream_tx::cancel_conn(self.conn_id);
+                                }
                             }
                         }
                         Data::Authorize => {
@@ -785,11 +807,21 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             let file_transfer_enabled = self.file_transfer_enabled;
                             let file_transfer_enabled_peer = self.file_transfer_enabled_peer;
                             let stop = is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled && file_transfer_enabled_peer);
-                            log::debug!(
-                                "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}, file_transfer_enabled_peer: {}",
-                                stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled, file_transfer_enabled_peer);
+                            if !matches!(
+                                _clip,
+                                clipboard::ClipboardFile::StreamBlock { .. }
+                                    | clipboard::ClipboardFile::StreamCredit { .. }
+                            ) {
+                                log::debug!(
+                                    "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}, file_transfer_enabled_peer: {}",
+                                    stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled, file_transfer_enabled_peer);
+                            }
                             if stop {
                                 ContextSend::set_is_stopped();
+                            } else if matches!(_clip, clipboard::ClipboardFile::StreamBlock { .. } | clipboard::ClipboardFile::StreamDone { .. })
+                                && !(is_clipboard_enabled && file_transfer_enabled && file_transfer_enabled_peer)
+                            {
+                                // Pushed stream data is not stoppable; drop it once file transfer is off.
                             } else {
                                 if _clip.is_beginning_message() && crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y" {
                                     // If one way file transfer is enabled, don't send clipboard file to client
@@ -852,6 +884,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             task_runner.run().await;
         }
         if task_runner.conn_id > 0 {
+            #[cfg(target_os = "windows")]
+            clipboard::remove_channel_by_conn_id(task_runner.conn_id);
             task_runner
                 .cm
                 .remove_connection(task_runner.conn_id, task_runner.close);

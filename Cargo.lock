@@ -670,6 +670,7 @@ dependencies = [
  "tokio",
  "users",
  "winapi 0.3.9",
+ "zstd",
 ]
 
 [[package]]

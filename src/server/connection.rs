@@ -499,6 +499,7 @@ pub struct Connection<'a> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
+    clip_bulk_queue: crate::common::BulkSendQueue,
 }
 
 impl ConnInner {
@@ -719,6 +720,7 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal_user_token: None,
             terminal_generic_service: None,
+            clip_bulk_queue: crate::common::BulkSendQueue::new(),
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
         };
@@ -1015,7 +1017,16 @@ impl Connection<'_> {
                                         clip,
                                         hbb_common::get_version_number(&conn.lr.version),
                                     );
-                                    allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+                                    if matches!(
+                                        &clip,
+                                        clipboard::ClipboardFile::FileContentsResponse { .. }
+                                            | clipboard::ClipboardFile::StreamBlock { .. }
+                                            | clipboard::ClipboardFile::StreamDone { .. }
+                                    ) {
+                                        conn.clip_bulk_queue.push(clip_2_msg(clip));
+                                    } else {
+                                        allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+                                    }
                                 }
                             }
                         }
@@ -1175,6 +1186,32 @@ impl Connection<'_> {
                         break;
                     }
                 },
+                _ = tokio::task::yield_now(), if !conn.clip_bulk_queue.is_empty() => {
+                    // Bulk responses yield to video frames unless the queue head has
+                    // waited CLIP_BULK_MAX_DELAY, so a busy video stream cannot stall
+                    // the transfer until the peer's response timeout fires.
+                    let starving = conn.clip_bulk_queue.is_starving();
+                    let mut served_video = false;
+                    if !starving {
+                        if let Ok((instant, value)) = rx_video.try_recv() {
+                            served_video = true;
+                            if !conn.video_ack_required {
+                                if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                    video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                                }
+                            }
+                            if let Err(err) = conn.stream.send(&value as &Message).await {
+                                conn.on_close(&err.to_string(), true).await;
+                                break;
+                            }
+                        }
+                    }
+                    if !served_video {
+                        if let Some(msg) = conn.clip_bulk_queue.pop_front() {
+                            allow_err!(conn.stream.send(&msg).await);
+                        }
+                    }
+                }
                 Some((instant, value)) = rx.recv() => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
@@ -3641,6 +3678,7 @@ impl Connection<'_> {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
+                    let stream_flag = crate::clipboard_file::format_list_push_stream_flag(&clip);
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -3659,12 +3697,18 @@ impl Connection<'_> {
                     } else if let Some(clip) = msg_2_clip(clip) {
                         #[cfg(target_os = "windows")]
                         {
+                            if let Some(flag) = stream_flag {
+                                self.send_to_cm(ipc::Data::ClipboardFilePushStream(flag));
+                            }
                             self.send_to_cm(ipc::Data::ClipboardFile(clip));
                         }
                         #[cfg(feature = "unix-file-copy-paste")]
                         if crate::is_support_file_copy_paste(&self.lr.version)
                             && self.file_transfer_enabled()
                         {
+                            if let Some(flag) = stream_flag {
+                                clipboard::set_conn_push_stream(self.inner.id(), flag);
+                            }
                             let mut out_msgs = vec![];
 
                             #[cfg(target_os = "macos")]
@@ -3714,7 +3758,21 @@ impl Connection<'_> {
                                         continue;
                                     }
                                 }
-                                self.send(msg).await;
+                                if matches!(
+                                    msg.union,
+                                    Some(message::Union::Cliprdr(Cliprdr {
+                                        union: Some(
+                                            cliprdr::Union::FileContentsResponse(_)
+                                                | cliprdr::Union::StreamBlock(_)
+                                                | cliprdr::Union::StreamDone(_)
+                                        ),
+                                        ..
+                                    }))
+                                ) {
+                                    self.clip_bulk_queue.push(msg);
+                                } else {
+                                    self.send(msg).await;
+                                }
                             }
                         }
                     }
@@ -5275,12 +5333,16 @@ impl Connection<'_> {
             if q != BoolOption::NotSet {
                 self.enable_file_transfer = q == BoolOption::Yes;
                 #[cfg(target_os = "windows")]
-                self.send_to_cm(ipc::Data::ClipboardFileEnabled(
-                    self.file_transfer_enabled(),
-                ));
+                {
+                    self.send_to_cm(ipc::Data::ClipboardFileEnabled(
+                        self.file_transfer_enabled(),
+                    ));
+                }
                 #[cfg(feature = "unix-file-copy-paste")]
                 if !self.enable_file_transfer {
                     self.try_empty_file_clipboard();
+                    clipboard::set_conn_push_stream(self.inner.id(), false);
+                    clipboard::stream_tx::cancel_conn(self.inner.id());
                 }
                 #[cfg(feature = "unix-file-copy-paste")]
                 if let Some(s) = self.server.upgrade() {
@@ -6569,10 +6631,21 @@ impl Connection<'_> {
         }
         let is_stopping_allowed = clip.is_stopping_allowed();
         let file_transfer_enabled = self.file_transfer_enabled();
-        let stop = is_stopping_allowed && !file_transfer_enabled;
-        log::debug!(
-            "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
-            stop, is_stopping_allowed, file_transfer_enabled);
+        // Pushed stream data is not a stoppable message; drop it once file transfer is off.
+        let is_stream_data = matches!(
+            clip,
+            clipboard::ClipboardFile::StreamBlock { .. } | clipboard::ClipboardFile::StreamDone { .. }
+        );
+        let stop = (is_stopping_allowed || is_stream_data) && !file_transfer_enabled;
+        if !matches!(
+            clip,
+            clipboard::ClipboardFile::StreamBlock { .. }
+                | clipboard::ClipboardFile::StreamCredit { .. }
+        ) {
+            log::debug!(
+                "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
+                stop, is_stopping_allowed, file_transfer_enabled);
+        }
         if !stop {
             use base::config::keys::OPTION_ONE_WAY_FILE_TRANSFER;
             // Note: Code will not reach here if `crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y"` is true.
@@ -6584,11 +6657,13 @@ impl Connection<'_> {
                 // If one way file transfer is enabled, don't send clipboard file to client
             } else {
                 // Maybe we should end the connection, because copy&paste files causes everything to wait.
-                allow_err!(
-                    self.stream
-                        .send(&crate::clipboard_file::clip_2_msg(clip))
-                        .await
-                );
+                let msg = crate::clipboard_file::clip_2_msg(clip);
+                if is_stream_data {
+                    // Keep blocks and the final done in order, and yield to video.
+                    self.clip_bulk_queue.push(msg);
+                } else {
+                    allow_err!(self.stream.send(&msg).await);
+                }
             }
         }
     }
@@ -6810,7 +6885,8 @@ async fn start_ipc(
                     Err(err) => {
                         return Err(err.into());
                     }
-                    Ok(Some(data)) => {
+                    Ok(Some(mut data)) => {
+                        stream.read_data(&mut data).await?;
                         match data {
                             ipc::Data::ClickTime(_)=> {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
@@ -6844,7 +6920,7 @@ async fn start_ipc(
             }
             res = rx_to_cm.recv() => {
                 match res {
-                    Some(data) => {
+                    Some(mut data) => {
                         if let Data::FS(ipc::FS::WriteBlock{id,
                             file_num,
                             data,
@@ -6852,7 +6928,7 @@ async fn start_ipc(
                                 stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
                                 stream.send_raw(data).await?;
                         } else {
-                            stream.send(&data).await?;
+                            stream.send_data(&mut data).await?;
                         }
                     }
                     None => {

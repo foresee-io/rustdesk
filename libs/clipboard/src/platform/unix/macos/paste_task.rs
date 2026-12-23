@@ -1,4 +1,5 @@
 use crate::{
+    is_conn_push_stream,
     platform::unix::{FileDescription, FileType, BLOCK_SIZE},
     send_data, ClipboardFile, CliprdrError, ProgressPercent,
 };
@@ -136,8 +137,112 @@ impl PasteTask {
             log::error!("Failed to initialize paste task: {}", &error);
             task_handle.on_error(error);
         }
+        let use_push_stream = task_handle
+            .files
+            .first()
+            .map(|f| is_conn_push_stream(f.conn_id))
+            .unwrap_or(false);
         if task_handle.is_finished() {
             task_handle.on_finished();
+        } else if use_push_stream {
+            *task_lock = Some(task_handle);
+            let exit = self.exit.clone();
+            let handle = self.handle.clone();
+            thread::spawn(move || {
+                let mut buf = vec![0u8; BLOCK_SIZE as usize];
+                loop {
+                    let params = {
+                        let mut task_lock = handle.lock().unwrap();
+                        let Some(th) = task_lock.as_mut() else { break };
+                        if th.is_finished() || *exit.lock().unwrap() {
+                            break;
+                        }
+                        let list_index = th.progress.list_index;
+                        let Some(file) = th.files.get(list_index as usize) else {
+                            break;
+                        };
+                        if file.size <= th.progress.offset {
+                            break;
+                        }
+                        // Keep the legacy 5 s watchdog quiet while StreamBlocks bypass rx_file_contents.
+                        th.progress.last_sent_time = Instant::now();
+                        (
+                            file.conn_id,
+                            file.clip_data_id,
+                            list_index,
+                            th.progress.offset,
+                            file.size,
+                        )
+                    };
+                    let (conn_id, clip_data_id, list_index, offset, file_size) = params;
+                    let want = (BLOCK_SIZE as u64).min(file_size - offset) as usize;
+                    let res = crate::stream_rx::global().read(
+                        conn_id,
+                        clip_data_id,
+                        list_index as u32,
+                        offset,
+                        file_size,
+                        &mut buf[..want],
+                        Duration::from_secs(3),
+                        &|| {
+                            *exit.lock().unwrap()
+                                || handle
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .map(|th| th.progress.is_canceled)
+                                    .unwrap_or(true)
+                        },
+                        &|msg| send_data(conn_id, msg),
+                    );
+                    let mut task_lock = handle.lock().unwrap();
+                    let Some(th) = task_lock.as_mut() else { break };
+                    if th.is_finished() {
+                        // `cancel()` or the legacy watchdog already cleaned up.
+                        break;
+                    }
+                    if *exit.lock().unwrap() || th.progress.is_canceled {
+                        th.on_cancelled();
+                        break;
+                    }
+                    match res {
+                        Ok(n) => {
+                            if let Err(e) = th.handle_file_contents_response(FileContentsResponse {
+                                conn_id,
+                                msg_flags: 0x01,
+                                stream_id: list_index,
+                                requested_data: buf[..n].to_vec(),
+                            }) {
+                                log::error!("Failed to write streamed clipboard file: {}", &e);
+                                th.on_error(e);
+                                break;
+                            }
+                            if th.is_finished() {
+                                th.on_finished();
+                                break;
+                            }
+                        }
+                        Err(crate::stream_rx::RxError::FallbackPull) => {
+                            // Leave `th` in `handle` for the legacy pull worker to continue.
+                            if let Err(e) = th.send_file_contents_request() {
+                                th.on_error(e);
+                            }
+                            break;
+                        }
+                        Err(crate::stream_rx::RxError::Stopped) => {
+                            th.on_cancelled();
+                            break;
+                        }
+                        Err(e) => {
+                            th.on_error(CliprdrError::CommonError {
+                                description: format!("clipboard stream read failed: {:?}", e),
+                            });
+                            break;
+                        }
+                    }
+                }
+            });
+            return;
         } else {
             if let Err(e) = task_handle.send_file_contents_request() {
                 log::error!("Failed to send file contents request, error: {}", &e);

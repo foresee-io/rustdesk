@@ -407,6 +407,8 @@ pub enum Data {
     ClipboardFile(ClipboardFile),
     ClipboardFileEnabled(bool),
     #[cfg(target_os = "windows")]
+    ClipboardFilePushStream(bool),
+    #[cfg(target_os = "windows")]
     ClipboardNonFile(Option<(String, Vec<ClipboardNonFile>)>),
     PrivacyModeState((i32, PrivacyModeState, String)),
     TestRendezvousServer,
@@ -1749,6 +1751,21 @@ pub async fn start_pa() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn clipboard_ipc_payload_mut(data: &mut Data) -> Option<&mut Vec<u8>> {
+    let Data::ClipboardFile(clip) = data else {
+        return None;
+    };
+    match clip {
+        ClipboardFile::FileContentsResponse {
+            requested_data, ..
+        } => Some(requested_data),
+        ClipboardFile::FormatDataResponse { format_data, .. } => Some(format_data),
+        ClipboardFile::StreamBlock { data, .. } => Some(data),
+        _ => None,
+    }
+}
+
 pub struct ConnectionTmpl<T> {
     inner: Framed<T, BytesCodec>,
 }
@@ -1769,6 +1786,23 @@ where
         let v = serde_json::to_vec(data)?;
         self.inner.send(bytes::Bytes::from(v)).await?;
         Ok(())
+    }
+
+    pub async fn send_with_raw(&mut self, data: &Data, raw: bytes::Bytes) -> ResultType<()> {
+        let v = serde_json::to_vec(data)?;
+        self.inner.feed(bytes::Bytes::from(v)).await?;
+        self.inner.feed(raw).await?;
+        self.inner.flush().await?;
+        Ok(())
+    }
+
+    pub async fn send_data(&mut self, data: &mut Data) -> ResultType<()> {
+        #[cfg(target_os = "windows")]
+        if let Some(payload) = clipboard_ipc_payload_mut(data) {
+            let payload = std::mem::take(payload);
+            return self.send_with_raw(data, payload.into()).await;
+        }
+        self.send(data).await
     }
 
     async fn send_config(&mut self, name: &str, value: String) -> ResultType<()> {
@@ -1843,6 +1877,14 @@ where
                 bail!("reset by the peer");
             }
         }
+    }
+
+    pub async fn read_data(&mut self, _data: &mut Data) -> ResultType<()> {
+        #[cfg(target_os = "windows")]
+        if let Some(payload) = clipboard_ipc_payload_mut(_data) {
+            *payload = self.next_raw().await?.into();
+        }
+        Ok(())
     }
 
     pub async fn send_raw(&mut self, data: Bytes) -> ResultType<()> {
@@ -2670,5 +2712,66 @@ mod test {
     #[test]
     fn test_select_server_uid_fails_when_multiple_servers_are_ambiguous() {
         assert!(select_server_uid_for_user_main_ipc(&[501, 502], None, false).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn test_clipboard_file_ipc_payload_bypass() {
+        use crate::ipc::{ClipboardFile, ConnectionTmpl, Data};
+        let (a, b) = tokio::io::duplex(1024);
+        let mut tx = ConnectionTmpl::new(a);
+        let mut rx = ConnectionTmpl::new(b);
+
+        for payload in [vec![], vec![0, 255, b'"', b']', b'\\', b'\n', 7]] {
+            let mut data =
+                Data::ClipboardFile(ClipboardFile::FileContentsResponse {
+                    msg_flags: 1,
+                    stream_id: 2,
+                    requested_data: payload.clone(),
+                });
+            tx.send_data(&mut data).await.unwrap();
+            let mut received = rx.next().await.unwrap().unwrap();
+            rx.read_data(&mut received).await.unwrap();
+            let Data::ClipboardFile(ClipboardFile::FileContentsResponse {
+                msg_flags,
+                stream_id,
+                requested_data,
+            }) = received
+            else {
+                panic!("unexpected clipboard message");
+            };
+            assert_eq!((msg_flags, stream_id), (1, 2));
+            assert_eq!(requested_data, payload);
+        }
+
+        let payload = vec![0, 255, 1, 2, 3];
+        let mut data = Data::ClipboardFile(ClipboardFile::FormatDataResponse {
+            msg_flags: 3,
+            format_data: payload.clone(),
+        });
+        tx.send_data(&mut data).await.unwrap();
+        let mut received = rx.next().await.unwrap().unwrap();
+        rx.read_data(&mut received).await.unwrap();
+        let Data::ClipboardFile(ClipboardFile::FormatDataResponse {
+            msg_flags,
+            format_data,
+        }) = received
+        else {
+            panic!("unexpected clipboard message");
+        };
+        assert_eq!(msg_flags, 3);
+        assert_eq!(format_data, payload);
+
+        let mut data = Data::ClipboardFile(ClipboardFile::FormatList {
+            format_list: vec![(1, "text".to_owned())],
+        });
+        tx.send_data(&mut data).await.unwrap();
+        let mut received = rx.next().await.unwrap().unwrap();
+        rx.read_data(&mut received).await.unwrap();
+        assert!(matches!(
+            received,
+            Data::ClipboardFile(ClipboardFile::FormatList { format_list })
+                if format_list == vec![(1, "text".to_owned())]
+        ));
     }
 }

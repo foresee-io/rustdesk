@@ -465,6 +465,65 @@ pub fn get_file_list_pdu(conn_id: i32) -> Vec<u8> {
     clip_files.files_pdu.clone()
 }
 
+struct UnixFileListResolver;
+
+impl crate::stream_tx::ClipFileListResolver for UnixFileListResolver {
+    fn resolve(
+        &self,
+        conn_id: i32,
+        clip_data_id: i32,
+        list_index: u32,
+        emit_audit: bool,
+    ) -> crate::stream_tx::ResolvedStreamFile {
+        use crate::stream_tx::ResolvedStreamFile;
+        let mut current = CLIP_FILES.lock();
+        let mut retired = RETIRED_CLIP_FILES.lock();
+        let current_ptr: *const ClipFiles = &*current;
+        let Some(clip_files) = select_clip_files(&mut current, &mut retired, conn_id, Some(clip_data_id))
+        else {
+            return ResolvedStreamFile::Error(format!(
+                "file list {} is not available to conn: {}",
+                clip_data_id, conn_id
+            ));
+        };
+        let is_current = std::ptr::eq(&*clip_files, current_ptr);
+        let idx = list_index as usize;
+        let Some(file) = clip_files.file_list.get(idx) else {
+            return ResolvedStreamFile::EndOfList;
+        };
+        if file.is_dir {
+            return ResolvedStreamFile::Directory;
+        }
+        let audit_files = if emit_audit && idx == clip_files.first_file_index {
+            let files: Vec<(String, u64)> = clip_files
+                .file_list
+                .iter()
+                .filter_map(|f| {
+                    if f.path.is_file() {
+                        Some((f.path.to_string_lossy().to_string(), f.size))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (!files.is_empty()).then_some(files)
+        } else {
+            None
+        };
+        ResolvedStreamFile::Disk {
+            path: file.path.clone(),
+            name_for_ext: file.name.clone(),
+            expected_size: file.size,
+            retired_mtime: (!is_current).then_some(file.last_write_time),
+            audit_files,
+        }
+    }
+}
+
+pub fn resolver() -> Arc<dyn crate::stream_tx::ClipFileListResolver> {
+    Arc::new(UnixFileListResolver)
+}
+
 #[cfg(test)]
 mod sig_test {
     use super::*;

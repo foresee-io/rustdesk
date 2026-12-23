@@ -107,6 +107,7 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    clip_bulk_queue: crate::common::BulkSendQueue,
 }
 
 #[derive(Default)]
@@ -162,6 +163,7 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            clip_bulk_queue: crate::common::BulkSendQueue::new(),
         }
     }
 
@@ -338,7 +340,29 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-                            self.handle_local_clipboard_msg(&mut peer, _msg).await;
+                            if let Some(bulk_msg) = self.handle_local_clipboard_msg(&mut peer, _msg).await {
+                                self.clip_bulk_queue.push(bulk_msg);
+                            }
+                        }
+                        _ = tokio::task::yield_now(), if !self.clip_bulk_queue.is_empty() => {
+                            // Bulk responses yield to UI messages unless the queue head has
+                            // waited CLIP_BULK_MAX_DELAY, so a busy UI channel cannot stall
+                            // the transfer until the peer's response timeout fires.
+                            let starving = self.clip_bulk_queue.is_starving();
+                            let mut served_ui = false;
+                            if !starving {
+                                if let Ok(d) = self.receiver.try_recv() {
+                                    served_ui = true;
+                                    if !self.handle_msg_from_ui(d, &mut peer).await {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !served_ui {
+                                if let Some(msg) = self.clip_bulk_queue.pop_front() {
+                                    allow_err!(peer.send(&msg).await);
+                                }
+                            }
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
@@ -503,7 +527,7 @@ impl<T: InvokeUiSession> Remote<T> {
         &mut self,
         peer: &mut Stream,
         msg: Option<clipboard::ClipboardFile>,
-    ) {
+    ) -> Option<Message> {
         match msg {
             Some(clip) => match clip {
                 clipboard::ClipboardFile::NotifyCallback {
@@ -526,10 +550,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     let view_only = self.handler.lc.read().unwrap().view_only.v;
                     let stop = is_stopping_allowed
                         && (view_only || !(server_file_transfer_enabled && file_transfer_enabled));
-                    log::debug!(
-                        "Process clipboard message from system, view_only: {}, stop: {}, is_stopping_allowed: {}, server_file_transfer_enabled: {}, file_transfer_enabled: {}",
-                        view_only, stop, is_stopping_allowed, server_file_transfer_enabled, file_transfer_enabled
-                    );
+                    if !matches!(
+                        &clip,
+                        clipboard::ClipboardFile::StreamBlock { .. }
+                            | clipboard::ClipboardFile::StreamCredit { .. }
+                    ) {
+                        log::debug!(
+                            "Process clipboard message from system, view_only: {}, stop: {}, is_stopping_allowed: {}, server_file_transfer_enabled: {}, file_transfer_enabled: {}",
+                            view_only, stop, is_stopping_allowed, server_file_transfer_enabled, file_transfer_enabled
+                        );
+                    }
                     if stop {
                         #[cfg(target_os = "windows")]
                         {
@@ -541,7 +571,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             log::error!("failed to restart clipboard context: {}", e);
                             // to-do: Show msgbox with "Don't show again" option
                         };
-                        log::debug!("Send system clipboard message to remote");
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if matches!(&clip, clipboard::ClipboardFile::FormatList { .. }) {
                             self.initial_clipboard_pending = false;
@@ -551,7 +580,16 @@ impl<T: InvokeUiSession> Remote<T> {
                             clip,
                             self.handler.lc.read().unwrap().version,
                         );
+                        let is_bulk = matches!(
+                            &clip,
+                            clipboard::ClipboardFile::FileContentsResponse { .. }
+                                | clipboard::ClipboardFile::StreamBlock { .. }
+                                | clipboard::ClipboardFile::StreamDone { .. }
+                        );
                         let msg = crate::clipboard_file::clip_2_msg(clip);
+                        if is_bulk {
+                            return Some(msg);
+                        }
                         allow_err!(peer.send(&msg).await);
                     }
                 }
@@ -560,6 +598,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 // unreachable!()
             }
         }
+        None
     }
 
     fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
@@ -2906,15 +2945,41 @@ impl<T: InvokeUiSession> Remote<T> {
                         && *self.handler.server_file_transfer_enabled.read().unwrap())
             })
         {
+            // A push stream outlives the request that started it. Its credits are gated above,
+            // so stop it here too, or the sender idles until its credit timeout.
+            if self.client_conn_id != 0
+                && matches!(
+                    clip.union,
+                    Some(base::message_proto::cliprdr::Union::StreamCredit(_))
+                )
+            {
+                clipboard::stream_tx::cancel_conn(self.client_conn_id);
+            }
             return;
         }
-        log::debug!("handling cliprdr msg from server peer");
+        if !matches!(
+            clip.union,
+            Some(
+                base::message_proto::cliprdr::Union::StreamBlock(_)
+                    | base::message_proto::cliprdr::Union::StreamCredit(_)
+            )
+        ) {
+            log::debug!("handling cliprdr msg from server peer");
+        }
         #[cfg(feature = "flutter")]
         if let Some(base::message_proto::cliprdr::Union::FormatList(_)) = &clip.union {
             if self.client_conn_id
                 != clipboard::get_client_conn_id(&crate::flutter::get_cur_peer_id()).unwrap_or(0)
             {
                 return;
+            }
+        }
+
+        // The source announces per copy whether it serves the files as a stream; a FormatList
+        // without the flag (older peer) selects the pull path and drops any previous stream path.
+        if self.client_conn_id != 0 {
+            if let Some(stream) = crate::clipboard_file::format_list_push_stream_flag(&clip) {
+                clipboard::set_conn_push_stream(self.client_conn_id, stream);
             }
         }
 
@@ -2926,7 +2991,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let is_stopping_allowed = clip.is_beginning_message();
         let file_transfer_enabled = self.handler.is_file_clipboard_required();
         let stop = is_stopping_allowed && !file_transfer_enabled;
-        log::debug!(
+        log::trace!(
                 "Process clipboard message from server peer, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
                 stop, is_stopping_allowed, file_transfer_enabled);
         if !stop {
@@ -2983,7 +3048,21 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
 
                 for msg in out_msgs.into_iter() {
-                    allow_err!(_peer.send(&msg).await);
+                    if matches!(
+                        msg.union,
+                        Some(message::Union::Cliprdr(base::message_proto::Cliprdr {
+                            union: Some(
+                                base::message_proto::cliprdr::Union::FileContentsResponse(_)
+                                    | base::message_proto::cliprdr::Union::StreamBlock(_)
+                                    | base::message_proto::cliprdr::Union::StreamDone(_)
+                            ),
+                            ..
+                        }))
+                    ) {
+                        self.clip_bulk_queue.push(msg);
+                    } else {
+                        allow_err!(_peer.send(&msg).await);
+                    }
                 }
             }
         }
