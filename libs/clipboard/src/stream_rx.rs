@@ -28,15 +28,6 @@ use std::{
 const FILECONTENTS_RANGE: i32 = 0x2;
 const CB_RESPONSE_OK: i32 = 0x1;
 const CV_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// How long a fresh push stream may stay silent before the peer is assumed not to know
-/// `StreamStart` (it drops unknown `Cliprdr` variants without answering) and the list is
-/// read by pull instead. Several RTTs of even a satellite link, far below the response
-/// timeout; a merely slow sender only costs speed, since pull works against any peer.
-const FIRST_BLOCK_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_millis(200)
-} else {
-    Duration::from_secs(5)
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxError {
@@ -76,7 +67,6 @@ struct ConnRxState {
     queue: VecDeque<RxBlock>,
     buffered_raw_bytes: u64,
     in_flight_credits: u64,
-    stream_started: Option<Instant>,
     /// Raw bytes granted (initial credits included) and received on the current stream.
     granted_total: u64,
     recv_total: u64,
@@ -113,7 +103,6 @@ impl Default for ConnRxState {
             queue: VecDeque::new(),
             buffered_raw_bytes: 0,
             in_flight_credits: 0,
-            stream_started: None,
             granted_total: 0,
             recv_total: 0,
             credit_marks: VecDeque::new(),
@@ -140,7 +129,6 @@ impl ConnRxState {
         self.queue.clear();
         self.buffered_raw_bytes = 0;
         self.in_flight_credits = 0;
-        self.stream_started = None;
         self.granted_total = 0;
         self.recv_total = 0;
         self.credit_marks.clear();
@@ -333,7 +321,6 @@ impl ClipStreamReceiver {
                 st.next_expected_offset = offset;
                 st.cur_file_size = file_size;
                 st.in_flight_credits = init_credits as u64;
-                st.stream_started = Some(Instant::now());
                 st.granted_total = init_credits as u64;
                 st.credit_marks.push_back((Instant::now(), 0));
                 start_msg = Some(ClipboardFile::StreamStart {
@@ -372,32 +359,6 @@ impl ClipStreamReceiver {
                 }
                 if st.is_fallback(clip_data_id) {
                     drop(st);
-                    let written = self.read_fallback_pull(
-                        &entry,
-                        clip_data_id,
-                        list_index,
-                        cur_offset,
-                        file_size,
-                        &mut dst[total..],
-                        timeout,
-                        is_stopped,
-                        emit,
-                    )?;
-                    return Ok(total + written);
-                }
-                // Nothing at all came back for a fresh stream: the peer does not speak push
-                // streams. Pull from here on, which every peer serves.
-                if st.recv_total == 0
-                    && st.queue.is_empty()
-                    && st.done.is_none()
-                    && st.active
-                    && st.stream_started.map_or(false, |t| t.elapsed() >= FIRST_BLOCK_TIMEOUT)
-                {
-                    let stream_id = st.stream_id;
-                    st.fallback_clip_data_ids.insert(clip_data_id, true);
-                    st.reset_push();
-                    drop(st);
-                    let _ = emit(ClipboardFile::StreamCancel { stream_id });
                     let written = self.read_fallback_pull(
                         &entry,
                         clip_data_id,
@@ -747,6 +708,23 @@ impl ClipStreamReceiver {
             && (raw_len as u64)
                 <= st.in_flight_credits.saturating_add(MIN_READ_CHUNK as u64);
         if !(contiguous && len_ok && within_credit) {
+            hbb_common::log::warn!(
+                "clipboard stream {} protocol violation: contiguous={}, len_ok={}, within_credit={}, block=(index={}, offset={}, raw_len={}, data_len={}, compressed={}), expected=(index={}, offset={}), in_flight_credits={}, max_block={}, min_chunk={}",
+                stream_id,
+                contiguous,
+                len_ok,
+                within_credit,
+                list_index,
+                offset,
+                raw_len,
+                data.len(),
+                compressed,
+                st.next_expected_index,
+                st.next_expected_offset,
+                st.in_flight_credits,
+                PIPE_STREAM_MAX_BLOCK_SIZE,
+                MIN_READ_CHUNK
+            );
             st.done = Some("clipboard stream protocol violation".to_owned());
             entry.1.notify_all();
             return;
@@ -801,7 +779,14 @@ impl ClipStreamReceiver {
         }
         if fallback_pull {
             let cid = st.clip_data_id;
-            st.fallback_clip_data_ids.insert(cid, true);
+            if st.fallback_clip_data_ids.insert(cid, true).is_none() {
+                hbb_common::log::warn!(
+                    "clipboard stream {} (conn {}, clip_data_id {}) falling back to pull",
+                    stream_id,
+                    conn_id,
+                    cid
+                );
+            }
             st.reset_push();
         } else {
             st.done = Some(error);
@@ -1275,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn silent_peer_falls_back_to_pull() {
+    fn silent_peer_times_out_without_fallback_pull() {
         let rx = ClipStreamReceiver::new();
         let sent = Mutex::new(Vec::new());
         let emit = |m: ClipboardFile| {
@@ -1283,7 +1268,7 @@ mod tests {
             Ok(())
         };
         let mut buf = vec![0u8; 4096];
-        // The peer never answers anything: push times out quickly, pull then times out.
+        // A silent peer times out directly; we must not auto-fallback to pull on timeout.
         let res = rx.read(
             95,
             5,
@@ -1291,7 +1276,7 @@ mod tests {
             0,
             1024 * 1024,
             &mut buf,
-            Duration::from_millis(600),
+            Duration::from_millis(300),
             &|| false,
             &emit,
         );
@@ -1299,7 +1284,7 @@ mod tests {
         let sent = sent.lock().unwrap();
         assert!(matches!(sent[0], ClipboardFile::StreamStart { .. }));
         assert!(matches!(sent[1], ClipboardFile::StreamCancel { .. }));
-        assert!(sent
+        assert!(!sent
             .iter()
             .any(|m| matches!(m, ClipboardFile::FileContentsRequest { .. })));
     }

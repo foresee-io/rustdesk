@@ -281,6 +281,13 @@ fn run_stream_worker<F>(
                 // switches the clipboard list to pull from its current read position,
                 // whereas a plain `StreamDone` would read as a clean end of the list and
                 // silently truncate the paste.
+                hbb_common::log::warn!(
+                    "clipboard stream {} (conn {}, clip_data_id {}, index {}) falling back to pull",
+                    req.stream_id,
+                    conn_id,
+                    req.clip_data_id,
+                    cur_index
+                );
                 let _ = emit(ClipboardFile::StreamDone {
                     stream_id: req.stream_id,
                     error: String::new(),
@@ -390,8 +397,11 @@ fn run_stream_worker<F>(
                         cur_offset = 0;
                         break;
                     }
+                    // Never exceed granted credit: overshooting with `saturating_sub` loses
+                    // the overdraft whenever a `StreamCredit` arrives before the block reaches
+                    // the receiver, letting sender credits drift above receiver `in_flight_credits`.
                     let want = block_size
-                        .min((credits as usize).max(MIN_READ_CHUNK))
+                        .min(credits.min(usize::MAX as u64) as usize)
                         .min(remaining.min(usize::MAX as u64) as usize);
                     let mut buf = vec![0u8; want];
                     let mut filled = 0usize;
@@ -827,6 +837,54 @@ mod tests {
             } => {
                 assert!(*fallback_pull);
             }
+            other => panic!("expected StreamDone, got {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn never_exceeds_granted_credits() {
+        let data = vec![b'C'; 200 * 1024];
+        let p = make_tmp_file("credit.bin", &data);
+        let (tx, rx) = mpsc::channel();
+        let mgr = Arc::new(ClipStreamManager::new());
+        // Initial credit is smaller than MIN_READ_CHUNK (64 KiB) to verify the sender
+        // does not overshoot granted credit (which drifts against receiver accounting
+        // when a credit grant overlaps the block in flight).
+        let init_credit = 10_000u32;
+        mgr.start_stream(
+            23,
+            StreamStartReq {
+                stream_id: 33,
+                list_index: 0,
+                offset: 0,
+                clip_data_id: 1,
+                initial_credits: init_credit,
+                block_size: 256 * 1024,
+            },
+            Arc::new(VecResolver {
+                entries: vec![disk(&p, "credit.bin", data.len() as u64)],
+            }),
+            move |msg| {
+                let _ = tx.send(msg);
+                Ok(())
+            },
+        );
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ClipboardFile::StreamBlock { raw_len, .. } => {
+                assert_eq!(raw_len, init_credit);
+            }
+            other => panic!("expected StreamBlock, got {:?}", other),
+        }
+        mgr.on_credit(23, 33, 256 * 1024, 256 * 1024);
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ClipboardFile::StreamBlock { raw_len, .. } => {
+                assert_eq!(raw_len as usize, data.len() - init_credit as usize);
+            }
+            other => panic!("expected StreamBlock, got {:?}", other),
+        }
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ClipboardFile::StreamDone { error, .. } => assert!(error.is_empty()),
             other => panic!("expected StreamDone, got {:?}", other),
         }
         let _ = std::fs::remove_dir_all(p.parent().unwrap());

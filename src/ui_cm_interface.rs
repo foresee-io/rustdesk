@@ -678,9 +678,15 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     let is_clipboard_enabled = ContextSend::is_enabled();
                                     let file_transfer_enabled = self.file_transfer_enabled;
                                     let stop = !is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled);
-                                    log::debug!(
-                                        "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
-                                        stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled);
+                                    if !matches!(
+                                        _clip,
+                                        clipboard::ClipboardFile::StreamBlock { .. }
+                                            | clipboard::ClipboardFile::StreamCredit { .. }
+                                    ) {
+                                        log::debug!(
+                                            "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
+                                            stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled);
+                                    }
                                     if stop {
                                         ContextSend::set_is_stopped();
                                     } else {
@@ -909,9 +915,15 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             let file_transfer_enabled = self.file_transfer_enabled;
                             let file_transfer_enabled_peer = self.file_transfer_enabled_peer;
                             let stop = is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled && file_transfer_enabled_peer);
-                            log::debug!(
-                                "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}, file_transfer_enabled_peer: {}",
-                                stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled, file_transfer_enabled_peer);
+                            if !matches!(
+                                _clip,
+                                clipboard::ClipboardFile::StreamBlock { .. }
+                                    | clipboard::ClipboardFile::StreamCredit { .. }
+                            ) {
+                                log::debug!(
+                                    "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}, file_transfer_enabled_peer: {}",
+                                    stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled, file_transfer_enabled_peer);
+                            }
                             if stop {
                                 ContextSend::set_is_stopped();
                             } else if matches!(_clip, clipboard::ClipboardFile::StreamBlock { .. } | clipboard::ClipboardFile::StreamDone { .. })

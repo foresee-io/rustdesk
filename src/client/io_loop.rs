@@ -560,7 +560,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             log::error!("failed to restart clipboard context: {}", e);
                             // to-do: Show msgbox with "Don't show again" option
                         };
-                        log::debug!("Send system clipboard message to remote");
+                        if !matches!(
+                            &clip,
+                            clipboard::ClipboardFile::StreamBlock { .. }
+                                | clipboard::ClipboardFile::StreamCredit { .. }
+                        ) {
+                            log::debug!("Send system clipboard message to remote");
+                        }
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if matches!(&clip, clipboard::ClipboardFile::FormatList { .. }) {
                             self.initial_clipboard_pending = false;
@@ -2904,7 +2910,15 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             return;
         }
-        log::debug!("handling cliprdr msg from server peer");
+        if !matches!(
+            clip.union,
+            Some(
+                base::message_proto::cliprdr::Union::StreamBlock(_)
+                    | base::message_proto::cliprdr::Union::StreamCredit(_)
+            )
+        ) {
+            log::debug!("handling cliprdr msg from server peer");
+        }
         #[cfg(feature = "flutter")]
         if let Some(base::message_proto::cliprdr::Union::FormatList(_)) = &clip.union {
             if self.client_conn_id

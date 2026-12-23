@@ -6616,9 +6616,15 @@ impl Connection<'_> {
             clipboard::ClipboardFile::StreamBlock { .. } | clipboard::ClipboardFile::StreamDone { .. }
         );
         let stop = (is_stopping_allowed || is_stream_data) && !file_transfer_enabled;
-        log::debug!(
-            "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
-            stop, is_stopping_allowed, file_transfer_enabled);
+        if !matches!(
+            clip,
+            clipboard::ClipboardFile::StreamBlock { .. }
+                | clipboard::ClipboardFile::StreamCredit { .. }
+        ) {
+            log::debug!(
+                "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
+                stop, is_stopping_allowed, file_transfer_enabled);
+        }
         if !stop {
             use base::config::keys::OPTION_ONE_WAY_FILE_TRANSFER;
             // Note: Code will not reach here if `crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y"` is true.
