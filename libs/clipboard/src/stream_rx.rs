@@ -382,9 +382,15 @@ impl ClipStreamReceiver {
                     let delta = target.saturating_sub(outstanding);
                     if st.active && st.done.is_none() && delta >= bs as u64 {
                         let add = delta.min(u32::MAX as u64) as u32;
+                        // Only time a grant given to a sender with zero unreceived credit:
+                        // then `before == recv_total` and the mark times the new credit round trip
+                        // instead of draining prior in-flight credits or queued blocks.
+                        let sample_rtt = st.in_flight_credits == 0 && st.credit_marks.is_empty();
                         st.in_flight_credits = st.in_flight_credits.saturating_add(add as u64);
                         let before = st.granted_total;
-                        st.credit_marks.push_back((Instant::now(), before));
+                        if sample_rtt {
+                            st.credit_marks.push_back((Instant::now(), before));
+                        }
                         st.granted_total = before.saturating_add(add as u64);
                         credit_msg = Some(ClipboardFile::StreamCredit {
                             stream_id: st.stream_id,

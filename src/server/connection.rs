@@ -1020,8 +1020,6 @@ impl Connection<'_> {
                                     if matches!(
                                         &clip,
                                         clipboard::ClipboardFile::FileContentsResponse { .. }
-                                            | clipboard::ClipboardFile::StreamBlock { .. }
-                                            | clipboard::ClipboardFile::StreamDone { .. }
                                     ) {
                                         conn.clip_bulk_queue.push(clip_2_msg(clip));
                                     } else {
@@ -6657,9 +6655,12 @@ impl Connection<'_> {
                 // If one way file transfer is enabled, don't send clipboard file to client
             } else {
                 // Maybe we should end the connection, because copy&paste files causes everything to wait.
+                let is_pull_response =
+                    matches!(clip, clipboard::ClipboardFile::FileContentsResponse { .. });
                 let msg = crate::clipboard_file::clip_2_msg(clip);
-                if is_stream_data {
-                    // Keep blocks and the final done in order, and yield to video.
+                if is_pull_response {
+                    // Only legacy pull responses yield to video; push stream messages
+                    // are sent directly in arrival order to keep RTT samples clean.
                     self.clip_bulk_queue.push(msg);
                 } else {
                     allow_err!(self.stream.send(&msg).await);

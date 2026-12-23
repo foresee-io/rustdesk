@@ -583,8 +583,6 @@ impl<T: InvokeUiSession> Remote<T> {
                         let is_bulk = matches!(
                             &clip,
                             clipboard::ClipboardFile::FileContentsResponse { .. }
-                                | clipboard::ClipboardFile::StreamBlock { .. }
-                                | clipboard::ClipboardFile::StreamDone { .. }
                         );
                         let msg = crate::clipboard_file::clip_2_msg(clip);
                         if is_bulk {
@@ -3053,8 +3051,6 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(message::Union::Cliprdr(base::message_proto::Cliprdr {
                             union: Some(
                                 base::message_proto::cliprdr::Union::FileContentsResponse(_)
-                                    | base::message_proto::cliprdr::Union::StreamBlock(_)
-                                    | base::message_proto::cliprdr::Union::StreamDone(_)
                             ),
                             ..
                         }))
