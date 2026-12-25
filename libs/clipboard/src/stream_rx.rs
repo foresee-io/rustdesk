@@ -113,10 +113,11 @@ impl ConnRxState {
     }
 }
 
-/// Ends the current push stream after a failure the sender cannot know about.
+/// Resets the current push stream and tells the sender to stop.
 fn abort_push(
     entry: &Arc<(Mutex<ConnRxState>, Condvar)>,
     emit: &dyn Fn(ClipboardFile) -> Result<(), CliprdrError>,
+    err: RxError,
 ) -> RxError {
     let sid = {
         let mut st = entry.0.lock().unwrap();
@@ -127,7 +128,7 @@ fn abort_push(
     if let Some(stream_id) = sid {
         let _ = emit(ClipboardFile::StreamCancel { stream_id });
     }
-    RxError::Failed
+    err
 }
 
 pub struct ClipStreamReceiver {
@@ -257,13 +258,8 @@ impl ClipStreamReceiver {
             let wait_start = Instant::now();
             loop {
                 if is_stopped() {
-                    let sid = st.active.then_some(st.stream_id);
-                    st.reset_push();
                     drop(st);
-                    if let Some(stream_id) = sid {
-                        let _ = emit(ClipboardFile::StreamCancel { stream_id });
-                    }
-                    return Err(RxError::Stopped);
+                    return Err(abort_push(&entry, emit, RxError::Stopped));
                 }
                 if st.fallback_pull {
                     st.reset_push();
@@ -298,13 +294,8 @@ impl ClipStreamReceiver {
                     return Err(RxError::Failed);
                 }
                 if wait_start.elapsed() >= timeout {
-                    let sid = st.active.then_some(st.stream_id);
-                    st.reset_push();
                     drop(st);
-                    if let Some(stream_id) = sid {
-                        let _ = emit(ClipboardFile::StreamCancel { stream_id });
-                    }
-                    return Err(RxError::Timeout);
+                    return Err(abort_push(&entry, emit, RxError::Timeout));
                 }
                 let (guard, _) = entry.1.wait_timeout(st, CV_POLL_INTERVAL).unwrap();
                 st = guard;
@@ -314,7 +305,7 @@ impl ClipStreamReceiver {
             if front_idx > list_index {
                 // The sender moved past this file before delivering all of it.
                 drop(st);
-                return Err(abort_push(&entry, emit));
+                return Err(abort_push(&entry, emit, RxError::Failed));
             }
             if front_idx < list_index {
                 let popped = st.queue.pop_front().unwrap();
@@ -343,7 +334,7 @@ impl ClipStreamReceiver {
                         blk.decoded = Some(dec);
                     }
                     // Undecodable, or not the size the block announced.
-                    _ => return Err(abort_push(&entry, emit)),
+                    _ => return Err(abort_push(&entry, emit, RxError::Failed)),
                 }
             }
 
@@ -570,10 +561,10 @@ mod tests {
         ClipFileListResolver, ClipStreamSender, ResolvedStreamFile, StreamStartReq,
     };
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct TestResolver {
-        files: Vec<(PathBuf, String, u64)>,
+        entries: Vec<ResolvedStreamFile>,
     }
 
     impl ClipFileListResolver for TestResolver {
@@ -584,15 +575,22 @@ mod tests {
             list_index: u32,
             _emit_audit: bool,
         ) -> ResolvedStreamFile {
-            match self.files.get(list_index as usize) {
-                Some((p, name, size)) => ResolvedStreamFile::Disk {
-                    path: p.clone(),
-                    name_for_ext: name.clone(),
-                    expected_size: *size,
-                    retired_mtime: None,
-                    audit_files: None,
+            match self.entries.get(list_index as usize) {
+                Some(ResolvedStreamFile::Disk {
+                    path,
+                    name_for_ext,
+                    expected_size,
+                    retired_mtime,
+                    audit_files,
+                }) => ResolvedStreamFile::Disk {
+                    path: path.clone(),
+                    name_for_ext: name_for_ext.clone(),
+                    expected_size: *expected_size,
+                    retired_mtime: *retired_mtime,
+                    audit_files: audit_files.clone(),
                 },
-                None => ResolvedStreamFile::EndOfList,
+                Some(ResolvedStreamFile::Directory) => ResolvedStreamFile::Directory,
+                _ => ResolvedStreamFile::EndOfList,
             }
         }
     }
@@ -609,93 +607,136 @@ mod tests {
         p
     }
 
+    fn make_loopback_emit(
+        conn_id: i32,
+        tx_mgr: Arc<ClipStreamSender>,
+        rx: Arc<ClipStreamReceiver>,
+        resolver: Arc<dyn ClipFileListResolver>,
+        starts: Arc<AtomicUsize>,
+        cancels: Arc<AtomicUsize>,
+        saw_audit: Arc<AtomicBool>,
+    ) -> impl Fn(ClipboardFile) -> Result<(), CliprdrError> {
+        move |msg: ClipboardFile| -> Result<(), CliprdrError> {
+            match msg {
+                ClipboardFile::StreamStart {
+                    stream_id,
+                    list_index,
+                    offset,
+                    clip_data_id,
+                    max_in_flight,
+                } => {
+                    starts.fetch_add(1, Ordering::Relaxed);
+                    let rx_clone = Arc::clone(&rx);
+                    let audit_clone = Arc::clone(&saw_audit);
+                    tx_mgr.start_stream(
+                        conn_id,
+                        StreamStartReq {
+                            stream_id,
+                            list_index,
+                            offset,
+                            clip_data_id,
+                            max_in_flight,
+                        },
+                        Arc::clone(&resolver),
+                        move |out| {
+                            match out {
+                                ClipboardFile::Files { .. } => {
+                                    audit_clone.store(true, Ordering::Relaxed);
+                                }
+                                ClipboardFile::StreamBlock {
+                                    stream_id,
+                                    list_index,
+                                    offset,
+                                    raw_len,
+                                    data,
+                                    compressed,
+                                } => rx_clone.on_stream_block(
+                                    conn_id,
+                                    stream_id,
+                                    list_index,
+                                    offset,
+                                    raw_len,
+                                    data,
+                                    compressed,
+                                ),
+                                ClipboardFile::StreamDone {
+                                    stream_id,
+                                    error,
+                                    fallback_pull,
+                                } => rx_clone.on_stream_done(
+                                    conn_id,
+                                    stream_id,
+                                    error,
+                                    fallback_pull,
+                                ),
+                                _ => {}
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+                ClipboardFile::StreamAck {
+                    stream_id,
+                    consumed_bytes,
+                } => tx_mgr.on_ack(conn_id, stream_id, consumed_bytes),
+                ClipboardFile::StreamCancel { stream_id } => {
+                    cancels.fetch_add(1, Ordering::Relaxed);
+                    tx_mgr.on_cancel(conn_id, stream_id);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn loopback_multi_file_uses_single_stream_start() {
         let f1_data = vec![b'M'; 300 * 1024];
         let f2_data = b"small second file".to_vec();
         let p1 = write_tmp("loop1.txt", &f1_data);
-        let p2 = write_tmp("loop2.txt", &f2_data);
+        let p_empty = write_tmp("empty.txt", &[]);
+        let p2 = write_tmp("loop2.zip", &f2_data);
 
         let resolver: Arc<dyn ClipFileListResolver> = Arc::new(TestResolver {
-            files: vec![
-                (p1.clone(), "loop1.txt".into(), f1_data.len() as u64),
-                (p2.clone(), "loop2.txt".into(), f2_data.len() as u64),
+            entries: vec![
+                ResolvedStreamFile::Disk {
+                    path: p1.clone(),
+                    name_for_ext: "loop1.txt".into(),
+                    expected_size: f1_data.len() as u64,
+                    retired_mtime: None,
+                    audit_files: Some(vec![("loop1.txt".into(), f1_data.len() as u64)]),
+                },
+                ResolvedStreamFile::Directory,
+                ResolvedStreamFile::Disk {
+                    path: p_empty.clone(),
+                    name_for_ext: "empty.txt".into(),
+                    expected_size: 0,
+                    retired_mtime: None,
+                    audit_files: None,
+                },
+                ResolvedStreamFile::Disk {
+                    path: p2.clone(),
+                    name_for_ext: "loop2.zip".into(),
+                    expected_size: f2_data.len() as u64,
+                    retired_mtime: None,
+                    audit_files: None,
+                },
             ],
         });
         let tx_mgr = Arc::new(ClipStreamSender::new());
         let rx = Arc::new(ClipStreamReceiver::new());
-        let start_count = Arc::new(AtomicUsize::new(0));
-
-        let emit = {
-            let tx_mgr = Arc::clone(&tx_mgr);
-            let rx = Arc::clone(&rx);
-            let resolver = Arc::clone(&resolver);
-            let start_count = Arc::clone(&start_count);
-            move |msg: ClipboardFile| -> Result<(), CliprdrError> {
-                match msg {
-                    ClipboardFile::StreamStart {
-                        stream_id,
-                        list_index,
-                        offset,
-                        clip_data_id,
-                        max_in_flight,
-                    } => {
-                        start_count.fetch_add(1, Ordering::Relaxed);
-                        let rx_clone = Arc::clone(&rx);
-                        tx_mgr.start_stream(
-                            1,
-                            StreamStartReq {
-                                stream_id,
-                                list_index,
-                                offset,
-                                clip_data_id,
-                                max_in_flight,
-                            },
-                            Arc::clone(&resolver),
-                            move |out| {
-                                match out {
-                                    ClipboardFile::StreamBlock {
-                                        stream_id,
-                                        list_index,
-                                        offset,
-                                        raw_len,
-                                        data,
-                                        compressed,
-                                    } => rx_clone.on_stream_block(
-                                        1,
-                                        stream_id,
-                                        list_index,
-                                        offset,
-                                        raw_len,
-                                        data,
-                                        compressed,
-                                    ),
-                                    ClipboardFile::StreamDone {
-                                        stream_id,
-                                        error,
-                                        fallback_pull,
-                                    } => rx_clone.on_stream_done(
-                                        1,
-                                        stream_id,
-                                        error,
-                                        fallback_pull,
-                                    ),
-                                    _ => {}
-                                }
-                                Ok(())
-                            },
-                        );
-                    }
-                    ClipboardFile::StreamAck {
-                        stream_id,
-                        consumed_bytes,
-                    } => tx_mgr.on_ack(1, stream_id, consumed_bytes),
-                    ClipboardFile::StreamCancel { stream_id } => tx_mgr.on_cancel(1, stream_id),
-                    _ => {}
-                }
-                Ok(())
-            }
-        };
+        let starts = Arc::new(AtomicUsize::new(0));
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let saw_audit = Arc::new(AtomicBool::new(false));
+        let emit = make_loopback_emit(
+            1,
+            tx_mgr,
+            Arc::clone(&rx),
+            resolver,
+            Arc::clone(&starts),
+            cancels,
+            Arc::clone(&saw_audit),
+        );
 
         // Read file 1 in 64 KiB slices (simulating Explorer IStream::Read).
         let mut out1 = Vec::new();
@@ -721,13 +762,13 @@ mod tests {
         }
         assert_eq!(out1, f1_data);
 
-        // Read file 2: should reuse the prefetched push stream (still 1 StreamStart!).
+        // Read file 2 at index 3 (skipping directory and empty file) using the same stream.
         let mut out2 = vec![0u8; f2_data.len()];
         let n = rx
             .read(
                 1,
                 99,
-                1,
+                3,
                 0,
                 f2_data.len() as u64,
                 &mut out2,
@@ -737,153 +778,132 @@ mod tests {
             )
             .unwrap();
         assert_eq!(&out2[..n], &f2_data[..]);
-        assert_eq!(start_count.load(Ordering::Relaxed), 1);
+        assert!(saw_audit.load(Ordering::Relaxed));
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
 
         let _ = std::fs::remove_dir_all(p1.parent().unwrap());
+        let _ = std::fs::remove_dir_all(p_empty.parent().unwrap());
         let _ = std::fs::remove_dir_all(p2.parent().unwrap());
     }
 
     #[test]
-    fn early_fallback_before_any_block_returns_to_pull() {
+    fn fallback_pull_only_allowed_before_first_block() {
         let rx = Arc::new(ClipStreamReceiver::new());
-        let rx_clone = Arc::clone(&rx);
-        let emit = move |msg: ClipboardFile| -> Result<(), CliprdrError> {
-            if let ClipboardFile::StreamStart { stream_id, .. } = msg {
-                rx_clone.on_stream_done(7, stream_id, String::new(), true);
-            }
-            Ok(())
-        };
-
         let mut dst = vec![0u8; 32];
+
+        // Before any block: fallback_pull succeeds.
+        let rx_c = Arc::clone(&rx);
         let err = rx
-            .read(7, 55, 0, 0, 32, &mut dst, Duration::from_secs(2), &|| false, &emit)
+            .read(
+                7,
+                55,
+                0,
+                0,
+                32,
+                &mut dst,
+                Duration::from_secs(2),
+                &|| false,
+                &move |msg| {
+                    if let ClipboardFile::StreamStart { stream_id, .. } = msg {
+                        rx_c.on_stream_done(7, stream_id, String::new(), true);
+                    }
+                    Ok(())
+                },
+            )
             .unwrap_err();
         assert_eq!(err, RxError::FallbackPull);
-    }
 
-    #[test]
-    fn fallback_after_stream_blocks_is_rejected() {
-        let rx = Arc::new(ClipStreamReceiver::new());
-        let rx_clone = Arc::clone(&rx);
-        let emit = move |msg: ClipboardFile| -> Result<(), CliprdrError> {
-            if let ClipboardFile::StreamStart { stream_id, .. } = msg {
-                rx_clone.on_stream_block(7, stream_id, 0, 0, 4, b"abcd".to_vec(), false);
-                rx_clone.on_stream_done(7, stream_id, String::new(), true);
-            }
-            Ok(())
-        };
-
-        let mut dst = vec![0u8; 32];
+        // After a block has arrived: fallback_pull is rejected.
+        let rx_c = Arc::clone(&rx);
         let err = rx
-            .read(7, 55, 0, 0, 32, &mut dst, Duration::from_secs(2), &|| false, &emit)
+            .read(
+                7,
+                56,
+                0,
+                0,
+                32,
+                &mut dst,
+                Duration::from_secs(2),
+                &|| false,
+                &move |msg| {
+                    if let ClipboardFile::StreamStart { stream_id, .. } = msg {
+                        rx_c.on_stream_block(7, stream_id, 0, 0, 4, b"abcd".to_vec(), false);
+                        rx_c.on_stream_done(7, stream_id, String::new(), true);
+                    }
+                    Ok(())
+                },
+            )
             .unwrap_err();
         assert_ne!(err, RxError::FallbackPull);
     }
 
     #[test]
-    fn backward_seek_cancels_previous_stream_and_restarts() {
-        let data: Vec<u8> = (0u8..=255).cycle().take(256 * 1024).collect();
+    fn seek_reuses_prefetched_window_and_restarts_on_backward_seek() {
+        let data: Vec<u8> = (0..512 * 1024)
+            .map(|i| ((i * 131 + i / 251) % 256) as u8)
+            .collect();
         let p = write_tmp("seek.bin", &data);
         let resolver: Arc<dyn ClipFileListResolver> = Arc::new(TestResolver {
-            files: vec![(p.clone(), "seek.bin".into(), data.len() as u64)],
+            entries: vec![ResolvedStreamFile::Disk {
+                path: p.clone(),
+                name_for_ext: "seek.bin".into(),
+                expected_size: data.len() as u64,
+                retired_mtime: None,
+                audit_files: None,
+            }],
         });
         let tx_mgr = Arc::new(ClipStreamSender::new());
         let rx = Arc::new(ClipStreamReceiver::new());
         let starts = Arc::new(AtomicUsize::new(0));
         let cancels = Arc::new(AtomicUsize::new(0));
+        let emit = make_loopback_emit(
+            10,
+            tx_mgr,
+            Arc::clone(&rx),
+            resolver,
+            Arc::clone(&starts),
+            Arc::clone(&cancels),
+            Arc::new(AtomicBool::new(false)),
+        );
 
-        let emit = {
-            let tx_mgr = Arc::clone(&tx_mgr);
-            let rx = Arc::clone(&rx);
-            let resolver = Arc::clone(&resolver);
-            let starts = Arc::clone(&starts);
-            let cancels = Arc::clone(&cancels);
-            move |msg: ClipboardFile| -> Result<(), CliprdrError> {
-                match msg {
-                    ClipboardFile::StreamStart {
-                        stream_id,
-                        list_index,
-                        offset,
-                        clip_data_id,
-                        max_in_flight,
-                    } => {
-                        starts.fetch_add(1, Ordering::Relaxed);
-                        let rx_clone = Arc::clone(&rx);
-                        tx_mgr.start_stream(
-                            10,
-                            StreamStartReq {
-                                stream_id,
-                                list_index,
-                                offset,
-                                clip_data_id,
-                                max_in_flight,
-                            },
-                            Arc::clone(&resolver),
-                            move |out| {
-                                match out {
-                                    ClipboardFile::StreamBlock {
-                                        stream_id,
-                                        list_index,
-                                        offset,
-                                        raw_len,
-                                        data,
-                                        compressed,
-                                    } => rx_clone.on_stream_block(
-                                        10,
-                                        stream_id,
-                                        list_index,
-                                        offset,
-                                        raw_len,
-                                        data,
-                                        compressed,
-                                    ),
-                                    ClipboardFile::StreamDone {
-                                        stream_id,
-                                        error,
-                                        fallback_pull,
-                                    } => rx_clone.on_stream_done(
-                                        10,
-                                        stream_id,
-                                        error,
-                                        fallback_pull,
-                                    ),
-                                    _ => {}
-                                }
-                                Ok(())
-                            },
-                        );
-                    }
-                    ClipboardFile::StreamAck {
-                        stream_id,
-                        consumed_bytes,
-                    } => tx_mgr.on_ack(10, stream_id, consumed_bytes),
-                    ClipboardFile::StreamCancel { stream_id } => {
-                        cancels.fetch_add(1, Ordering::Relaxed);
-                        tx_mgr.on_cancel(10, stream_id);
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-        };
-
-        let mut buf1 = vec![0u8; 4096];
-        let n1 = rx
+        let mut buf = vec![0u8; 4096];
+        let n0 = rx
             .read(
                 10,
                 77,
                 0,
-                128 * 1024,
+                0,
                 data.len() as u64,
-                &mut buf1,
+                &mut buf,
                 Duration::from_secs(5),
                 &|| false,
                 &emit,
             )
             .unwrap();
-        assert_eq!(&buf1[..n1], &data[128 * 1024..128 * 1024 + n1]);
+        assert_eq!(&buf[..n0], &data[..n0]);
 
-        let mut buf2 = vec![0u8; 4096];
+        // Wait briefly for the push worker to prefetch past 200 KiB, then seek forward into it.
+        std::thread::sleep(Duration::from_millis(30));
+        let fwd_off = 200 * 1024usize;
+        let mut fwd_buf = vec![0u8; 16 * 1024];
+        let n1 = rx
+            .read(
+                10,
+                77,
+                0,
+                fwd_off as u64,
+                data.len() as u64,
+                &mut fwd_buf,
+                Duration::from_secs(5),
+                &|| false,
+                &emit,
+            )
+            .unwrap();
+        assert_eq!(&fwd_buf[..n1], &data[fwd_off..fwd_off + n1]);
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        assert_eq!(cancels.load(Ordering::Relaxed), 0);
+
+        // Backward seek cancels the active stream and starts a new one.
         let n2 = rx
             .read(
                 10,
@@ -891,13 +911,13 @@ mod tests {
                 0,
                 0,
                 data.len() as u64,
-                &mut buf2,
+                &mut buf,
                 Duration::from_secs(5),
                 &|| false,
                 &emit,
             )
             .unwrap();
-        assert_eq!(&buf2[..n2], &data[..n2]);
+        assert_eq!(&buf[..n2], &data[..n2]);
         assert_eq!(starts.load(Ordering::Relaxed), 2);
         assert_eq!(cancels.load(Ordering::Relaxed), 1);
 
@@ -905,30 +925,35 @@ mod tests {
     }
 
     #[test]
-    fn cancel_conn_wakes_blocked_read_immediately() {
+    fn abort_and_cancel_conn_wake_blocked_read_immediately() {
         let rx = Arc::new(ClipStreamReceiver::new());
-        let rx_reader = Arc::clone(&rx);
-        let t0 = Instant::now();
-        let reader = std::thread::spawn(move || {
-            let mut buf = vec![0u8; 4096];
-            rx_reader.read(
-                88,
-                123,
-                0,
-                0,
-                1024 * 1024,
-                &mut buf,
-                Duration::from_secs(30),
-                &|| false,
-                &|_| Ok(()),
-            )
-        });
-
-        std::thread::sleep(Duration::from_millis(20));
-        rx.cancel_conn(88);
-        let res = reader.join().unwrap();
-        assert_eq!(res, Err(RxError::Failed));
-        assert!(t0.elapsed() < Duration::from_millis(500));
+        for (conn_id, use_abort) in [(88, false), (96, true)] {
+            let rx_reader = Arc::clone(&rx);
+            let t0 = Instant::now();
+            let reader = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                rx_reader.read(
+                    conn_id,
+                    123,
+                    0,
+                    0,
+                    1024 * 1024,
+                    &mut buf,
+                    Duration::from_secs(30),
+                    &|| false,
+                    &|_| Ok(()),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            if use_abort {
+                assert!(rx.abort_stream(conn_id).is_some());
+                assert_eq!(rx.abort_stream(conn_id), None);
+            } else {
+                rx.cancel_conn(conn_id);
+            }
+            assert_eq!(reader.join().unwrap(), Err(RxError::Failed));
+            assert!(t0.elapsed() < Duration::from_millis(500));
+        }
     }
 
     #[test]
@@ -1004,137 +1029,30 @@ mod tests {
     }
 
     #[test]
-    fn abort_stream_fails_blocked_reader_and_reports_id() {
+    fn abort_reader_only_cancels_matching_stream() {
         let rx = Arc::new(ClipStreamReceiver::new());
-        let rx_reader = Arc::clone(&rx);
-        let reader = std::thread::spawn(move || {
-            let mut buf = vec![0u8; 4096];
-            rx_reader.read(
-                96,
-                9,
-                0,
-                0,
-                1024 * 1024,
-                &mut buf,
-                Duration::from_secs(30),
-                &|| false,
-                &|_| Ok(()),
-            )
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        let sid = rx.abort_stream(96);
-        assert!(sid.is_some());
-        assert_eq!(reader.join().unwrap(), Err(RxError::Failed));
-        assert_eq!(rx.abort_stream(96), None);
-    }
-
-    fn seeded_rx(
-        conn_id: i32,
-        clip_data_id: i32,
-        data: Arc<Vec<u8>>,
-    ) -> (Arc<ClipStreamReceiver>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let rx = Arc::new(ClipStreamReceiver::new());
+        let rx_c = Arc::clone(&rx);
         let starts = Arc::new(AtomicUsize::new(0));
-        let cancels = Arc::new(AtomicUsize::new(0));
-        let (rx_c, starts_c, cancels_c) = (
-            Arc::clone(&rx),
-            Arc::clone(&starts),
-            Arc::clone(&cancels),
-        );
-        let data_c = Arc::clone(&data);
+        let starts_c = Arc::clone(&starts);
+        let data: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let data_c = data.clone();
         let emit = move |msg: ClipboardFile| -> Result<(), CliprdrError> {
-            match msg {
-                ClipboardFile::StreamStart { stream_id, .. } => {
-                    starts_c.fetch_add(1, Ordering::Relaxed);
-                    let block_len = 64 * 1024;
-                    for i in 0..8u64 {
-                        let off = i * block_len as u64;
-                        let chunk = data_c[(off as usize)..(off as usize + block_len)].to_vec();
-                        rx_c.on_stream_block(
-                            conn_id,
-                            stream_id,
-                            0,
-                            off,
-                            block_len as u32,
-                            chunk,
-                            false,
-                        );
-                    }
-                }
-                ClipboardFile::StreamCancel { .. } => {
-                    cancels_c.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
+            if let ClipboardFile::StreamStart { stream_id, .. } = msg {
+                starts_c.fetch_add(1, Ordering::Relaxed);
+                rx_c.on_stream_block(98, stream_id, 0, 0, data_c.len() as u32, data_c.clone(), false);
             }
             Ok(())
         };
         let mut first = vec![0u8; 4096];
         assert_eq!(
-            rx.read(
-                conn_id,
-                clip_data_id,
-                0,
-                0,
-                1024 * 1024,
-                &mut first,
-                Duration::from_millis(300),
-                &|| false,
-                &emit,
-            ),
+            rx.read(98, 5, 0, 0, 1024 * 1024, &mut first, Duration::from_millis(300), &|| false, &emit),
             Ok(4096)
         );
-        assert_eq!(&first[..], &data[..4096]);
-        (rx, starts, cancels)
-    }
-
-    #[test]
-    fn seek_into_prefetched_window_reuses_stream() {
-        let data: Arc<Vec<u8>> = Arc::new(
-            (0..512 * 1024)
-                .map(|i| ((i * 131 + i / 251) % 256) as u8)
-                .collect(),
-        );
-        let (rx, starts, cancels) = seeded_rx(97, 3, Arc::clone(&data));
-        let mut buf = vec![0u8; 16 * 1024];
-        let off = 200 * 1024usize;
-        let n = rx
-            .read(
-                97,
-                3,
-                0,
-                off as u64,
-                1024 * 1024,
-                &mut buf,
-                Duration::from_millis(300),
-                &|| false,
-                &|_| Ok(()),
-            )
-            .unwrap();
-        assert_eq!(n, buf.len());
-        assert_eq!(&buf[..], &data[off..off + n]);
-        assert_eq!(starts.load(Ordering::Relaxed), 1);
-        assert_eq!(cancels.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn abort_reader_only_cancels_matching_stream() {
-        let data: Arc<Vec<u8>> = Arc::new((0..512 * 1024).map(|i| (i % 251) as u8).collect());
-        let (rx, starts, _) = seeded_rx(98, 5, Arc::clone(&data));
         assert_eq!(rx.abort_reader(98, 6, 0), None);
         assert_eq!(rx.abort_reader(98, 5, 99), None);
         let mut next = vec![0u8; 4096];
         assert_eq!(
-            rx.read(
-                98,
-                5,
-                0,
-                4096,
-                1024 * 1024,
-                &mut next,
-                Duration::from_millis(300),
-                &|| false,
-                &|_| Ok(()),
-            ),
+            rx.read(98, 5, 0, 4096, 1024 * 1024, &mut next, Duration::from_millis(300), &|| false, &|_| Ok(())),
             Ok(4096)
         );
         assert_eq!(starts.load(Ordering::Relaxed), 1);

@@ -2762,6 +2762,32 @@ mod test {
         assert_eq!(msg_flags, 3);
         assert_eq!(format_data, payload);
 
+        let block_payload = vec![0, 255, 9, 8, 7, 6];
+        let mut data = Data::ClipboardFile(ClipboardFile::StreamBlock {
+            stream_id: 9,
+            list_index: 1,
+            offset: 4096,
+            raw_len: 1024,
+            data: block_payload.clone(),
+            compressed: true,
+        });
+        tx.send_data(&mut data).await.unwrap();
+        let mut received = rx.next().await.unwrap().unwrap();
+        rx.read_data(&mut received).await.unwrap();
+        let Data::ClipboardFile(ClipboardFile::StreamBlock {
+            stream_id,
+            list_index,
+            offset,
+            raw_len,
+            data: got_data,
+            compressed,
+        }) = received
+        else {
+            panic!("unexpected clipboard message");
+        };
+        assert_eq!((stream_id, list_index, offset, raw_len, compressed), (9, 1, 4096, 1024, true));
+        assert_eq!(got_data, block_payload);
+
         let mut data = Data::ClipboardFile(ClipboardFile::FormatList {
             format_list: vec![(1, "text".to_owned())],
         });

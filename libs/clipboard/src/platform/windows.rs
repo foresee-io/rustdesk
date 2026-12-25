@@ -632,6 +632,10 @@ pub extern "C" fn wf_cliprdr_rx_cancel_reader(
 struct WindowsFileListResolver;
 
 impl crate::stream_tx::ClipFileListResolver for WindowsFileListResolver {
+    fn may_fallback_pull(&self) -> bool {
+        true
+    }
+
     fn resolve(
         &self,
         conn_id: i32,

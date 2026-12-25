@@ -499,7 +499,6 @@ pub struct Connection<'a> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
-    clip_bulk_queue: crate::common::BulkSendQueue,
 }
 
 impl ConnInner {
@@ -720,7 +719,6 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal_user_token: None,
             terminal_generic_service: None,
-            clip_bulk_queue: crate::common::BulkSendQueue::new(),
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
         };
@@ -1017,14 +1015,7 @@ impl Connection<'_> {
                                         clip,
                                         hbb_common::get_version_number(&conn.lr.version),
                                     );
-                                    if matches!(
-                                        &clip,
-                                        clipboard::ClipboardFile::FileContentsResponse { .. }
-                                    ) {
-                                        conn.clip_bulk_queue.push(clip_2_msg(clip));
-                                    } else {
-                                        allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
-                                    }
+                                    allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
                                 }
                             }
                         }
@@ -1184,32 +1175,6 @@ impl Connection<'_> {
                         break;
                     }
                 },
-                _ = tokio::task::yield_now(), if !conn.clip_bulk_queue.is_empty() => {
-                    // Bulk responses yield to video frames unless the queue head has
-                    // waited CLIP_BULK_MAX_DELAY, so a busy video stream cannot stall
-                    // the transfer until the peer's response timeout fires.
-                    let starving = conn.clip_bulk_queue.is_starving();
-                    let mut served_video = false;
-                    if !starving {
-                        if let Ok((instant, value)) = rx_video.try_recv() {
-                            served_video = true;
-                            if !conn.video_ack_required {
-                                if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                                    video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
-                                }
-                            }
-                            if let Err(err) = conn.stream.send(&value as &Message).await {
-                                conn.on_close(&err.to_string(), true).await;
-                                break;
-                            }
-                        }
-                    }
-                    if !served_video {
-                        if let Some(msg) = conn.clip_bulk_queue.pop_front() {
-                            allow_err!(conn.stream.send(&msg).await);
-                        }
-                    }
-                }
                 Some((instant, value)) = rx.recv() => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
@@ -3756,21 +3721,7 @@ impl Connection<'_> {
                                         continue;
                                     }
                                 }
-                                if matches!(
-                                    msg.union,
-                                    Some(message::Union::Cliprdr(Cliprdr {
-                                        union: Some(
-                                            cliprdr::Union::FileContentsResponse(_)
-                                                | cliprdr::Union::StreamBlock(_)
-                                                | cliprdr::Union::StreamDone(_)
-                                        ),
-                                        ..
-                                    }))
-                                ) {
-                                    self.clip_bulk_queue.push(msg);
-                                } else {
-                                    self.send(msg).await;
-                                }
+                                self.send(msg).await;
                             }
                         }
                     }
@@ -6655,14 +6606,11 @@ impl Connection<'_> {
                 // If one way file transfer is enabled, don't send clipboard file to client
             } else {
                 // Maybe we should end the connection, because copy&paste files causes everything to wait.
-                let is_pull_response =
-                    matches!(clip, clipboard::ClipboardFile::FileContentsResponse { .. });
-                let msg = crate::clipboard_file::clip_2_msg(clip);
-                if is_pull_response {
-                    self.clip_bulk_queue.push(msg);
-                } else {
-                    allow_err!(self.stream.send(&msg).await);
-                }
+                allow_err!(
+                    self.stream
+                        .send(&crate::clipboard_file::clip_2_msg(clip))
+                        .await
+                );
             }
         }
     }

@@ -40,6 +40,14 @@ pub enum ResolvedStreamFile {
 }
 
 pub trait ClipFileListResolver: Send + Sync + 'static {
+    /// Motivation: Only Windows clipboard sources can expose OLE virtual `IStream`
+    /// entries (e.g. Outlook attachments, Shell/Zip views) that require `FallbackPull`.
+    /// Linux/macOS always serve local disk paths, so skipping the full-list pre-scan on
+    /// non-Windows avoids O(N) lock-and-resolve startup latency for large folders.
+    fn may_fallback_pull(&self) -> bool {
+        false
+    }
+
     fn resolve(
         &self,
         conn_id: i32,
@@ -242,34 +250,37 @@ fn run_stream_worker<F>(
     F: Fn(ClipboardFile) -> Result<(), CliprdrError>,
 {
     // Negotiate pull vs push for the whole batch before emitting any StreamBlock.
-    let mut pre_index = req.list_index;
-    loop {
-        if is_cancelled(&handle) {
-            return;
-        }
-        match resolver.resolve(conn_id, req.clip_data_id, pre_index, false) {
-            ResolvedStreamFile::Directory | ResolvedStreamFile::Disk { .. } => {
-                let Some(next) = pre_index.checked_add(1) else {
-                    break;
-                };
-                pre_index = next;
-            }
-            ResolvedStreamFile::EndOfList => break,
-            ResolvedStreamFile::FallbackPull => {
-                let _ = emit(ClipboardFile::StreamDone {
-                    stream_id: req.stream_id,
-                    error: String::new(),
-                    fallback_pull: true,
-                });
+    // Only needed on platforms whose resolver may yield `FallbackPull` (Windows OLE streams).
+    if resolver.may_fallback_pull() {
+        let mut pre_index = req.list_index;
+        loop {
+            if is_cancelled(&handle) {
                 return;
             }
-            ResolvedStreamFile::Error(err) => {
-                let _ = emit(ClipboardFile::StreamDone {
-                    stream_id: req.stream_id,
-                    error: err,
-                    fallback_pull: false,
-                });
-                return;
+            match resolver.resolve(conn_id, req.clip_data_id, pre_index, false) {
+                ResolvedStreamFile::Directory | ResolvedStreamFile::Disk { .. } => {
+                    let Some(next) = pre_index.checked_add(1) else {
+                        break;
+                    };
+                    pre_index = next;
+                }
+                ResolvedStreamFile::EndOfList => break,
+                ResolvedStreamFile::FallbackPull => {
+                    let _ = emit(ClipboardFile::StreamDone {
+                        stream_id: req.stream_id,
+                        error: String::new(),
+                        fallback_pull: true,
+                    });
+                    return;
+                }
+                ResolvedStreamFile::Error(err) => {
+                    let _ = emit(ClipboardFile::StreamDone {
+                        stream_id: req.stream_id,
+                        error: err,
+                        fallback_pull: false,
+                    });
+                    return;
+                }
             }
         }
     }
@@ -471,6 +482,10 @@ mod tests {
     }
 
     impl ClipFileListResolver for VecResolver {
+        fn may_fallback_pull(&self) -> bool {
+            true
+        }
+
         fn resolve(
             &self,
             _conn_id: i32,
@@ -514,133 +529,21 @@ mod tests {
     }
 
     #[test]
-    fn streams_multi_file_folder_skipping_dirs_and_empty_files() {
-        let data1 = vec![b'X'; 300 * 1024];
-        let p1 = make_tmp_file("f1.txt", &data1);
-        let p_empty = make_tmp_file("empty.txt", &[]);
-        let data2 = b"second file content".to_vec();
-        let p2 = make_tmp_file("f2.zip", &data2);
-
-        let resolver = Arc::new(VecResolver {
-            entries: vec![
-                ResolvedStreamFile::Disk {
-                    path: p1.clone(),
-                    name_for_ext: "f1.txt".into(),
-                    expected_size: data1.len() as u64,
-                    retired_mtime: None,
-                    audit_files: Some(vec![("f1.txt".into(), data1.len() as u64)]),
-                },
-                ResolvedStreamFile::Directory,
-                ResolvedStreamFile::Disk {
-                    path: p_empty.clone(),
-                    name_for_ext: "empty.txt".into(),
-                    expected_size: 0,
-                    retired_mtime: None,
-                    audit_files: None,
-                },
-                ResolvedStreamFile::Disk {
-                    path: p2.clone(),
-                    name_for_ext: "f2.zip".into(),
-                    expected_size: data2.len() as u64,
-                    retired_mtime: None,
-                    audit_files: None,
-                },
-            ],
-        });
-
-        let (tx, rx) = mpsc::channel();
-        let mgr = Arc::new(ClipStreamSender::new());
-        mgr.start_stream(
-            1,
-            StreamStartReq {
-                stream_id: 7,
-                list_index: 0,
-                offset: 0,
-                clip_data_id: 42,
-                max_in_flight: 1024 * 1024,
-            },
-            resolver,
-            move |msg| {
-                let _ = tx.send(msg);
-                Ok(())
-            },
-        );
-
-        let mut got_audit = false;
-        let mut got_f1 = Vec::new();
-        let mut got_f2 = Vec::new();
-        let mut got_done = false;
-        for msg in rx.iter().take(20) {
-            match msg {
-                ClipboardFile::Files { .. } => got_audit = true,
-                ClipboardFile::StreamBlock {
-                    list_index,
-                    raw_len,
-                    data,
-                    compressed,
-                    ..
-                } => {
-                    let dec = base::fs::decode_block_payload(&data, compressed, raw_len as usize)
-                        .unwrap();
-                    assert_eq!(dec.len() as u32, raw_len);
-                    match list_index {
-                        0 => got_f1.extend_from_slice(&dec),
-                        3 => got_f2.extend_from_slice(&dec),
-                        other => panic!("unexpected list_index {}", other),
-                    }
-                }
-                ClipboardFile::StreamDone {
-                    error,
-                    fallback_pull,
-                    ..
-                } => {
-                    assert!(error.is_empty());
-                    assert!(!fallback_pull);
-                    got_done = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        assert!(got_audit);
-        assert_eq!(got_f1, data1);
-        assert_eq!(got_f2, data2);
-        assert!(got_done);
-
-        let _ = std::fs::remove_dir_all(p1.parent().unwrap());
-    }
-
-    #[test]
     fn rejects_retired_file_with_mismatched_mtime() {
         let data = b"changed".to_vec();
         let p = make_tmp_file("retired.bin", &data);
-        let resolver = Arc::new(VecResolver {
-            entries: vec![ResolvedStreamFile::Disk {
+        let out = run_one(
+            vec![ResolvedStreamFile::Disk {
                 path: p.clone(),
                 name_for_ext: "retired.bin".into(),
                 expected_size: data.len() as u64,
                 retired_mtime: Some(SystemTime::UNIX_EPOCH),
                 audit_files: None,
             }],
-        });
-        let (tx, rx) = mpsc::channel();
-        let mgr = Arc::new(ClipStreamSender::new());
-        mgr.start_stream(
             3,
-            StreamStartReq {
-                stream_id: 11,
-                list_index: 0,
-                offset: 0,
-                clip_data_id: 5,
-                max_in_flight: 256 * 1024,
-            },
-            resolver,
-            move |msg| {
-                let _ = tx.send(msg);
-                Ok(())
-            },
+            11,
         );
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        match out.last().unwrap() {
             ClipboardFile::StreamDone { error, .. } => assert!(error.contains("changed")),
             other => panic!("expected error StreamDone, got {:?}", other),
         }
@@ -648,20 +551,12 @@ mod tests {
     }
 
     #[test]
-    fn pauses_when_window_full_and_resumes_on_ack() {
-        let data = vec![b'Z'; 400 * 1024];
-        let p = make_tmp_file("pause_resume.bin", &data);
-        let resolver = Arc::new(VecResolver {
-            entries: vec![ResolvedStreamFile::Disk {
-                path: p.clone(),
-                name_for_ext: "pause_resume.bin".into(),
-                expected_size: data.len() as u64,
-                retired_mtime: None,
-                audit_files: None,
-            }],
-        });
+    fn respects_max_in_flight_and_resumes_on_ack() {
+        let data = vec![b'Z'; 25_000];
+        let p = make_tmp_file("window_resume.bin", &data);
         let (tx, rx) = mpsc::channel();
         let mgr = Arc::new(ClipStreamSender::new());
+        let window = 10_000u32;
         mgr.start_stream(
             4,
             StreamStartReq {
@@ -669,9 +564,11 @@ mod tests {
                 list_index: 0,
                 offset: 0,
                 clip_data_id: 6,
-                max_in_flight: STREAM_BLOCK_SIZE,
+                max_in_flight: window,
             },
-            resolver,
+            Arc::new(VecResolver {
+                entries: vec![disk(&p, "window_resume.bin", data.len() as u64)],
+            }),
             move |msg| {
                 let _ = tx.send(msg);
                 Ok(())
@@ -679,6 +576,7 @@ mod tests {
         );
 
         let mut received = Vec::new();
+        // First block fills the window; sender must pause until acked.
         match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
             ClipboardFile::StreamBlock {
                 data: d,
@@ -686,15 +584,16 @@ mod tests {
                 raw_len,
                 ..
             } => {
+                assert_eq!(raw_len, window);
                 received.extend_from_slice(
                     &base::fs::decode_block_payload(&d, compressed, raw_len as usize).unwrap(),
                 );
             }
             other => panic!("expected first StreamBlock, got {:?}", other),
         }
-        assert_eq!(received.len(), STREAM_BLOCK_SIZE as usize);
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
 
-        mgr.on_ack(4, 12, STREAM_BLOCK_SIZE);
+        mgr.on_ack(4, 12, window);
         for msg in rx.iter().take(10) {
             match msg {
                 ClipboardFile::StreamBlock {
@@ -703,9 +602,11 @@ mod tests {
                     raw_len,
                     ..
                 } => {
+                    assert!(raw_len <= window);
                     received.extend_from_slice(
                         &base::fs::decode_block_payload(&d, compressed, raw_len as usize).unwrap(),
                     );
+                    mgr.on_ack(4, 12, raw_len);
                 }
                 ClipboardFile::StreamDone { error, .. } => {
                     assert!(error.is_empty());
@@ -758,23 +659,20 @@ mod tests {
     }
 
     #[test]
-    fn reports_file_shorter_than_announced() {
+    fn respects_announced_file_size_bounds() {
         let data = vec![b'S'; 1000];
-        let p = make_tmp_file("short.bin", &data);
-        let out = run_one(vec![disk(&p, "short.bin", 5000)], 20, 30);
-        match out.last().unwrap() {
+        let p = make_tmp_file("bounds.bin", &data);
+
+        // File shorter than announced -> error StreamDone.
+        let out_short = run_one(vec![disk(&p, "bounds.bin", 5000)], 20, 30);
+        match out_short.last().unwrap() {
             ClipboardFile::StreamDone { error, .. } => assert!(error.contains("shorter")),
             other => panic!("expected error StreamDone, got {:?}", other),
         }
-        let _ = std::fs::remove_dir_all(p.parent().unwrap());
-    }
 
-    #[test]
-    fn never_sends_past_announced_size() {
-        let data = vec![b'G'; 1000];
-        let p = make_tmp_file("grown.bin", &data);
-        let out = run_one(vec![disk(&p, "grown.bin", 600)], 21, 31);
-        let total: u32 = out
+        // File grew past announced size -> never sends past expected_size.
+        let out_grown = run_one(vec![disk(&p, "bounds.bin", 600)], 21, 31);
+        let total: u32 = out_grown
             .iter()
             .filter_map(|m| match m {
                 ClipboardFile::StreamBlock { raw_len, .. } => Some(*raw_len),
@@ -782,7 +680,7 @@ mod tests {
             })
             .sum();
         assert_eq!(total, 600);
-        match out.last().unwrap() {
+        match out_grown.last().unwrap() {
             ClipboardFile::StreamDone { error, .. } => assert!(error.is_empty()),
             other => panic!("expected StreamDone, got {:?}", other),
         }
@@ -807,47 +705,6 @@ mod tests {
             }
             other => panic!("expected StreamDone, got {:?}", other),
         }
-        let _ = std::fs::remove_dir_all(p.parent().unwrap());
-    }
-
-    #[test]
-    fn never_exceeds_max_in_flight() {
-        let data = vec![b'C'; 200 * 1024];
-        let p = make_tmp_file("window.bin", &data);
-        let (tx, rx) = mpsc::channel();
-        let mgr = Arc::new(ClipStreamSender::new());
-        let window = 10_000u32;
-        mgr.start_stream(
-            23,
-            StreamStartReq {
-                stream_id: 33,
-                list_index: 0,
-                offset: 0,
-                clip_data_id: 1,
-                max_in_flight: window,
-            },
-            Arc::new(VecResolver {
-                entries: vec![disk(&p, "window.bin", data.len() as u64)],
-            }),
-            move |msg| {
-                let _ = tx.send(msg);
-                Ok(())
-            },
-        );
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            ClipboardFile::StreamBlock { raw_len, .. } => {
-                assert_eq!(raw_len, window);
-            }
-            other => panic!("expected StreamBlock, got {:?}", other),
-        }
-        mgr.on_ack(23, 33, window);
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            ClipboardFile::StreamBlock { raw_len, .. } => {
-                assert_eq!(raw_len, window);
-            }
-            other => panic!("expected second StreamBlock, got {:?}", other),
-        }
-        mgr.on_cancel(23, 33);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

@@ -516,8 +516,6 @@ fn get_ext(name: &str) -> &str {
     ""
 }
 
-pub const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
-
 #[inline]
 pub fn is_compressed_file(name: &str) -> bool {
     let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "png", "jpg"];
@@ -1262,12 +1260,8 @@ impl TransferJob {
             self.file_is_waiting = false;
         } else {
             self.finished_size += offset as u64;
-            if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name) {
-                let tmp = compress(&buf);
-                if tmp.len() < buf.len() {
-                    buf = tmp;
-                    compressed = true;
-                }
+            if matches!(self.data_source, DataSource::FilePath(_)) {
+                (buf, compressed) = encode_block_payload(buf, name);
             }
             self.transferred += buf.len() as u64;
         }
