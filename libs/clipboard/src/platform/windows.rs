@@ -979,8 +979,7 @@ pub fn server_clip_file(
             list_index,
             offset,
             clip_data_id,
-            initial_credits,
-            block_size,
+            max_in_flight,
         } => {
             crate::stream_tx::global().start_stream(
                 conn_id,
@@ -989,20 +988,18 @@ pub fn server_clip_file(
                     list_index,
                     offset,
                     clip_data_id,
-                    initial_credits,
-                    block_size,
+                    max_in_flight,
                 },
                 std::sync::Arc::new(WindowsFileListResolver),
                 move |out| crate::send_data(conn_id, out),
             );
             ret = ERROR_SUCCESS;
         }
-        ClipboardFile::StreamCredit {
+        ClipboardFile::StreamAck {
             stream_id,
-            add_bytes,
-            block_size,
+            consumed_bytes,
         } => {
-            crate::stream_tx::global().on_credit(conn_id, stream_id, add_bytes, block_size);
+            crate::stream_tx::global().on_ack(conn_id, stream_id, consumed_bytes);
             ret = ERROR_SUCCESS;
         }
         ClipboardFile::StreamCancel { stream_id } => {

@@ -553,7 +553,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     if !matches!(
                         &clip,
                         clipboard::ClipboardFile::StreamBlock { .. }
-                            | clipboard::ClipboardFile::StreamCredit { .. }
+                            | clipboard::ClipboardFile::StreamAck { .. }
                     ) {
                         log::debug!(
                             "Process clipboard message from system, view_only: {}, stop: {}, is_stopping_allowed: {}, server_file_transfer_enabled: {}, file_transfer_enabled: {}",
@@ -2943,12 +2943,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         && *self.handler.server_file_transfer_enabled.read().unwrap())
             })
         {
-            // A push stream outlives the request that started it. Its credits are gated above,
-            // so stop it here too, or the sender idles until its credit timeout.
+            // A push stream outlives the request that started it. Its acks are gated above,
+            // so stop it here too, or the sender idles until its ack timeout.
             if self.client_conn_id != 0
                 && matches!(
                     clip.union,
-                    Some(base::message_proto::cliprdr::Union::StreamCredit(_))
+                    Some(base::message_proto::cliprdr::Union::StreamAck(_))
                 )
             {
                 clipboard::stream_tx::cancel_conn(self.client_conn_id);
@@ -2959,7 +2959,7 @@ impl<T: InvokeUiSession> Remote<T> {
             clip.union,
             Some(
                 base::message_proto::cliprdr::Union::StreamBlock(_)
-                    | base::message_proto::cliprdr::Union::StreamCredit(_)
+                    | base::message_proto::cliprdr::Union::StreamAck(_)
             )
         ) {
             log::debug!("handling cliprdr msg from server peer");

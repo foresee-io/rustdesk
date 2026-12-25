@@ -1,14 +1,10 @@
-//! Platform-independent credit-driven push sender for clipboard file streams.
+//! Platform-independent push sender for clipboard file streams.
 //!
-//! Shares chunk sizing, sequential file open, and zstd block encoding with
-//! `base::fs::TransferJob`, while preserving cliprdr list resolution,
-//! retired-list integrity checks, and audit events.
+//! Uses a fixed in-flight byte window to bound memory across unbounded internal channels,
+//! while reusing `base::fs` sequential reads and zstd block encoding.
 
-use crate::{
-    pipe_ctrl::{PIPE_MAX_IN_FLIGHT_BYTES, PIPE_STREAM_MAX_BLOCK_SIZE},
-    ClipboardFile, CliprdrError,
-};
-use base::fs::{encode_block_payload, open_file_for_sequential_read, DEFAULT_BLOCK_SIZE};
+use crate::{ClipboardFile, CliprdrError};
+use base::fs::{encode_block_payload, open_file_for_sequential_read};
 use hbb_common::lazy_static;
 use std::{
     collections::HashMap,
@@ -18,12 +14,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub const STREAM_BLOCK_SIZE: u32 = 256 * 1024;
+pub const STREAM_MAX_IN_FLIGHT_BYTES: u32 = 8 * 1024 * 1024;
+
 // Disconnects are already cleaned up immediately by `cancel_conn()` and `emit()` errors.
 // Keep the idle wait generous so slow-disk stalls or AV scans > 30 s do not kill live transfers.
-const IDLE_CREDIT_TIMEOUT: Duration = Duration::from_secs(300);
-// Minimum block size requested from the receiver; blocks are still capped by held credit.
-pub const MIN_READ_CHUNK: usize = 64 * 1024;
-const MAX_READ_CHUNK: usize = PIPE_STREAM_MAX_BLOCK_SIZE as usize;
+const IDLE_ACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub enum ResolvedStreamFile {
     Disk {
@@ -59,13 +55,12 @@ pub struct StreamStartReq {
     pub list_index: u32,
     pub offset: u64,
     pub clip_data_id: i32,
-    pub initial_credits: u32,
-    pub block_size: u32,
+    pub max_in_flight: u32,
 }
 
 struct StreamTxState {
-    credits: u64,
-    block_size: usize,
+    in_flight_bytes: u64,
+    max_in_flight: u64,
     cancelled: bool,
 }
 
@@ -78,14 +73,6 @@ pub struct ClipStreamSender {
 impl Default for ClipStreamSender {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn clamp_block_size(bs: u32) -> usize {
-    if bs == 0 {
-        DEFAULT_BLOCK_SIZE
-    } else {
-        (bs as usize).clamp(MIN_READ_CHUNK, MAX_READ_CHUNK)
     }
 }
 
@@ -105,10 +92,15 @@ impl ClipStreamSender {
     ) where
         F: Fn(ClipboardFile) -> Result<(), CliprdrError> + Send + Sync + 'static,
     {
+        let max_in_flight = if req.max_in_flight == 0 {
+            STREAM_MAX_IN_FLIGHT_BYTES as u64
+        } else {
+            (req.max_in_flight as u64).min(STREAM_MAX_IN_FLIGHT_BYTES as u64)
+        };
         let handle: StreamTxHandle = Arc::new((
             Mutex::new(StreamTxState {
-                credits: (req.initial_credits as u64).min(PIPE_MAX_IN_FLIGHT_BYTES),
-                block_size: clamp_block_size(req.block_size),
+                in_flight_bytes: 0,
+                max_in_flight,
                 cancelled: false,
             }),
             Condvar::new(),
@@ -167,20 +159,14 @@ impl ClipStreamSender {
         }
     }
 
-    pub fn on_credit(&self, conn_id: i32, stream_id: u32, add_bytes: u32, block_size: u32) {
+    pub fn on_ack(&self, conn_id: i32, stream_id: u32, consumed_bytes: u32) {
         let handle = {
             let map = self.active.lock().unwrap();
             map.get(&(conn_id, stream_id)).cloned()
         };
         if let Some(h) = handle {
             let mut st = h.0.lock().unwrap();
-            st.credits = st
-                .credits
-                .saturating_add(add_bytes as u64)
-                .min(PIPE_MAX_IN_FLIGHT_BYTES);
-            if block_size > 0 {
-                st.block_size = clamp_block_size(block_size);
-            }
+            st.in_flight_bytes = st.in_flight_bytes.saturating_sub(consumed_bytes as u64);
             h.1.notify_all();
         }
     }
@@ -215,14 +201,14 @@ impl ClipStreamSender {
     }
 }
 
-/// `Err(true)` when the receiver granted no credit within `IDLE_CREDIT_TIMEOUT`,
+/// `Err(true)` when the receiver acknowledged no bytes within `IDLE_ACK_TIMEOUT`,
 /// `Err(false)` when the stream was cancelled.
-fn wait_for_credits(handle: &StreamTxHandle) -> Result<(u64, usize), bool> {
+fn wait_for_window(handle: &StreamTxHandle) -> Result<u64, bool> {
     let mut st = handle.0.lock().unwrap();
-    while st.credits == 0 && !st.cancelled {
-        let (guard, timeout_res) = handle.1.wait_timeout(st, IDLE_CREDIT_TIMEOUT).unwrap();
+    while st.in_flight_bytes >= st.max_in_flight && !st.cancelled {
+        let (guard, timeout_res) = handle.1.wait_timeout(st, IDLE_ACK_TIMEOUT).unwrap();
         st = guard;
-        if timeout_res.timed_out() && st.credits == 0 && !st.cancelled {
+        if timeout_res.timed_out() && st.in_flight_bytes >= st.max_in_flight && !st.cancelled {
             st.cancelled = true;
             return Err(true);
         }
@@ -230,15 +216,15 @@ fn wait_for_credits(handle: &StreamTxHandle) -> Result<(u64, usize), bool> {
     if st.cancelled {
         return Err(false);
     }
-    Ok((st.credits, st.block_size))
+    Ok(st.max_in_flight - st.in_flight_bytes)
 }
 
-fn deduct_credits(handle: &StreamTxHandle, sent_raw_len: u64) -> bool {
+fn add_in_flight(handle: &StreamTxHandle, sent_raw_len: u64) -> bool {
     let mut st = handle.0.lock().unwrap();
     if st.cancelled {
         return false;
     }
-    st.credits = st.credits.saturating_sub(sent_raw_len);
+    st.in_flight_bytes = st.in_flight_bytes.saturating_add(sent_raw_len);
     true
 }
 
@@ -386,13 +372,13 @@ fn run_stream_worker<F>(
                 }
 
                 loop {
-                    let (credits, block_size) = match wait_for_credits(&handle) {
+                    let avail = match wait_for_window(&handle) {
                         Ok(v) => v,
                         Err(timed_out) => {
                             if timed_out {
                                 let _ = emit(ClipboardFile::StreamDone {
                                     stream_id: req.stream_id,
-                                    error: "clipboard stream: no credit from receiver".to_owned(),
+                                    error: "clipboard stream: no ack from receiver".to_owned(),
                                     fallback_pull: false,
                                 });
                             }
@@ -407,11 +393,8 @@ fn run_stream_worker<F>(
                         cur_offset = 0;
                         break;
                     }
-                    // Never exceed granted credit: overshooting with `saturating_sub` loses
-                    // the overdraft whenever a `StreamCredit` arrives before the block reaches
-                    // the receiver, letting sender credits drift above receiver `in_flight_credits`.
-                    let want = block_size
-                        .min(credits.min(usize::MAX as u64) as usize)
+                    let want = (STREAM_BLOCK_SIZE as usize)
+                        .min(avail.min(usize::MAX as u64) as usize)
                         .min(remaining.min(usize::MAX as u64) as usize);
                     let mut buf = vec![0u8; want];
                     let mut filled = 0usize;
@@ -444,7 +427,7 @@ fn run_stream_worker<F>(
                     let chunk_offset = cur_offset;
                     let raw_len = filled as u32;
                     let (payload, compressed) = encode_block_payload(buf, &name_for_ext);
-                    if !deduct_credits(&handle, raw_len as u64) {
+                    if !add_in_flight(&handle, raw_len as u64) {
                         return;
                     }
                     if emit(ClipboardFile::StreamBlock {
@@ -532,7 +515,7 @@ mod tests {
 
     #[test]
     fn streams_multi_file_folder_skipping_dirs_and_empty_files() {
-        let data1 = vec![b'X'; 200 * 1024];
+        let data1 = vec![b'X'; 300 * 1024];
         let p1 = make_tmp_file("f1.txt", &data1);
         let p_empty = make_tmp_file("empty.txt", &[]);
         let data2 = b"second file content".to_vec();
@@ -574,8 +557,7 @@ mod tests {
                 list_index: 0,
                 offset: 0,
                 clip_data_id: 42,
-                initial_credits: 1024 * 1024,
-                block_size: DEFAULT_BLOCK_SIZE as u32,
+                max_in_flight: 1024 * 1024,
             },
             resolver,
             move |msg| {
@@ -598,7 +580,8 @@ mod tests {
                     compressed,
                     ..
                 } => {
-                    let dec = base::fs::decode_block_payload(&data, compressed, raw_len as usize).unwrap();
+                    let dec = base::fs::decode_block_payload(&data, compressed, raw_len as usize)
+                        .unwrap();
                     assert_eq!(dec.len() as u32, raw_len);
                     match list_index {
                         0 => got_f1.extend_from_slice(&dec),
@@ -649,8 +632,7 @@ mod tests {
                 list_index: 0,
                 offset: 0,
                 clip_data_id: 5,
-                initial_credits: 256 * 1024,
-                block_size: 128 * 1024,
+                max_in_flight: 256 * 1024,
             },
             resolver,
             move |msg| {
@@ -666,8 +648,8 @@ mod tests {
     }
 
     #[test]
-    fn pauses_on_zero_credits_and_resumes_when_granted() {
-        let data = vec![b'Z'; 300 * 1024];
+    fn pauses_when_window_full_and_resumes_on_ack() {
+        let data = vec![b'Z'; 400 * 1024];
         let p = make_tmp_file("pause_resume.bin", &data);
         let resolver = Arc::new(VecResolver {
             entries: vec![ResolvedStreamFile::Disk {
@@ -687,8 +669,7 @@ mod tests {
                 list_index: 0,
                 offset: 0,
                 clip_data_id: 6,
-                initial_credits: DEFAULT_BLOCK_SIZE as u32,
-                block_size: DEFAULT_BLOCK_SIZE as u32,
+                max_in_flight: STREAM_BLOCK_SIZE,
             },
             resolver,
             move |msg| {
@@ -699,18 +680,32 @@ mod tests {
 
         let mut received = Vec::new();
         match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            ClipboardFile::StreamBlock { data: d, compressed, raw_len, .. } => {
-                received.extend_from_slice(&base::fs::decode_block_payload(&d, compressed, raw_len as usize).unwrap());
+            ClipboardFile::StreamBlock {
+                data: d,
+                compressed,
+                raw_len,
+                ..
+            } => {
+                received.extend_from_slice(
+                    &base::fs::decode_block_payload(&d, compressed, raw_len as usize).unwrap(),
+                );
             }
             other => panic!("expected first StreamBlock, got {:?}", other),
         }
-        assert_eq!(received.len(), DEFAULT_BLOCK_SIZE);
+        assert_eq!(received.len(), STREAM_BLOCK_SIZE as usize);
 
-        mgr.on_credit(4, 12, 256 * 1024, 0);
+        mgr.on_ack(4, 12, STREAM_BLOCK_SIZE);
         for msg in rx.iter().take(10) {
             match msg {
-                ClipboardFile::StreamBlock { data: d, compressed, raw_len, .. } => {
-                    received.extend_from_slice(&base::fs::decode_block_payload(&d, compressed, raw_len as usize).unwrap());
+                ClipboardFile::StreamBlock {
+                    data: d,
+                    compressed,
+                    raw_len,
+                    ..
+                } => {
+                    received.extend_from_slice(
+                        &base::fs::decode_block_payload(&d, compressed, raw_len as usize).unwrap(),
+                    );
                 }
                 ClipboardFile::StreamDone { error, .. } => {
                     assert!(error.is_empty());
@@ -733,8 +728,7 @@ mod tests {
                 list_index: 0,
                 offset: 0,
                 clip_data_id: 1,
-                initial_credits: 4 * 1024 * 1024,
-                block_size: 128 * 1024,
+                max_in_flight: STREAM_MAX_IN_FLIGHT_BYTES,
             },
             Arc::new(VecResolver { entries }),
             move |msg| {
@@ -808,10 +802,7 @@ mod tests {
             .iter()
             .any(|m| matches!(m, ClipboardFile::StreamBlock { .. })));
         match out.last().unwrap() {
-            ClipboardFile::StreamDone {
-                fallback_pull,
-                ..
-            } => {
+            ClipboardFile::StreamDone { fallback_pull, .. } => {
                 assert!(*fallback_pull);
             }
             other => panic!("expected StreamDone, got {:?}", other),
@@ -820,15 +811,12 @@ mod tests {
     }
 
     #[test]
-    fn never_exceeds_granted_credits() {
+    fn never_exceeds_max_in_flight() {
         let data = vec![b'C'; 200 * 1024];
-        let p = make_tmp_file("credit.bin", &data);
+        let p = make_tmp_file("window.bin", &data);
         let (tx, rx) = mpsc::channel();
         let mgr = Arc::new(ClipStreamSender::new());
-        // Initial credit is smaller than the minimum block size (64 KiB) to verify the
-        // sender does not overshoot granted credit (which drifts against receiver accounting
-        // when a credit grant overlaps the block in flight).
-        let init_credit = 10_000u32;
+        let window = 10_000u32;
         mgr.start_stream(
             23,
             StreamStartReq {
@@ -836,11 +824,10 @@ mod tests {
                 list_index: 0,
                 offset: 0,
                 clip_data_id: 1,
-                initial_credits: init_credit,
-                block_size: 256 * 1024,
+                max_in_flight: window,
             },
             Arc::new(VecResolver {
-                entries: vec![disk(&p, "credit.bin", data.len() as u64)],
+                entries: vec![disk(&p, "window.bin", data.len() as u64)],
             }),
             move |msg| {
                 let _ = tx.send(msg);
@@ -849,21 +836,18 @@ mod tests {
         );
         match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
             ClipboardFile::StreamBlock { raw_len, .. } => {
-                assert_eq!(raw_len, init_credit);
+                assert_eq!(raw_len, window);
             }
             other => panic!("expected StreamBlock, got {:?}", other),
         }
-        mgr.on_credit(23, 33, 256 * 1024, 256 * 1024);
+        mgr.on_ack(23, 33, window);
         match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
             ClipboardFile::StreamBlock { raw_len, .. } => {
-                assert_eq!(raw_len as usize, data.len() - init_credit as usize);
+                assert_eq!(raw_len, window);
             }
-            other => panic!("expected StreamBlock, got {:?}", other),
+            other => panic!("expected second StreamBlock, got {:?}", other),
         }
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            ClipboardFile::StreamDone { error, .. } => assert!(error.is_empty()),
-            other => panic!("expected StreamDone, got {:?}", other),
-        }
+        mgr.on_cancel(23, 33);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

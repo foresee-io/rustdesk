@@ -6638,7 +6638,7 @@ impl Connection<'_> {
         if !matches!(
             clip,
             clipboard::ClipboardFile::StreamBlock { .. }
-                | clipboard::ClipboardFile::StreamCredit { .. }
+                | clipboard::ClipboardFile::StreamAck { .. }
         ) {
             log::debug!(
                 "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
@@ -6659,8 +6659,6 @@ impl Connection<'_> {
                     matches!(clip, clipboard::ClipboardFile::FileContentsResponse { .. });
                 let msg = crate::clipboard_file::clip_2_msg(clip);
                 if is_pull_response {
-                    // Only legacy pull responses yield to video; push stream messages
-                    // are sent directly in arrival order to keep RTT samples clean.
                     self.clip_bulk_queue.push(msg);
                 } else {
                     allow_err!(self.stream.send(&msg).await);

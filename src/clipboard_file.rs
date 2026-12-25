@@ -186,8 +186,7 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
             list_index,
             offset,
             clip_data_id,
-            initial_credits,
-            block_size,
+            max_in_flight,
         } => Message {
             union: Some(message::Union::Cliprdr(Cliprdr {
                 union: Some(cliprdr::Union::StreamStart(CliprdrStreamStart {
@@ -195,24 +194,21 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
                     list_index,
                     offset,
                     clip_data_id,
-                    initial_credits,
-                    block_size,
+                    max_in_flight,
                     ..Default::default()
                 })),
                 ..Default::default()
             })),
             ..Default::default()
         },
-        ClipboardFile::StreamCredit {
+        ClipboardFile::StreamAck {
             stream_id,
-            add_bytes,
-            block_size,
+            consumed_bytes,
         } => Message {
             union: Some(message::Union::Cliprdr(Cliprdr {
-                union: Some(cliprdr::Union::StreamCredit(CliprdrStreamCredit {
+                union: Some(cliprdr::Union::StreamAck(CliprdrStreamAck {
                     stream_id,
-                    add_bytes,
-                    block_size,
+                    consumed_bytes,
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -318,13 +314,11 @@ pub fn msg_2_clip(msg: Cliprdr) -> Option<ClipboardFile> {
             list_index: data.list_index,
             offset: data.offset,
             clip_data_id: data.clip_data_id,
-            initial_credits: data.initial_credits,
-            block_size: data.block_size,
+            max_in_flight: data.max_in_flight,
         }),
-        Some(cliprdr::Union::StreamCredit(data)) => Some(ClipboardFile::StreamCredit {
+        Some(cliprdr::Union::StreamAck(data)) => Some(ClipboardFile::StreamAck {
             stream_id: data.stream_id,
-            add_bytes: data.add_bytes,
-            block_size: data.block_size,
+            consumed_bytes: data.consumed_bytes,
         }),
         Some(cliprdr::Union::StreamCancel(data)) => Some(ClipboardFile::StreamCancel {
             stream_id: data.stream_id,
@@ -396,7 +390,7 @@ pub fn is_file_data_request(msg: &Cliprdr) -> bool {
         Some(cliprdr::Union::FormatDataRequest(_))
             | Some(cliprdr::Union::FileContentsRequest(_))
             | Some(cliprdr::Union::StreamStart(_))
-            | Some(cliprdr::Union::StreamCredit(_))
+            | Some(cliprdr::Union::StreamAck(_))
     )
 }
 
@@ -454,7 +448,12 @@ pub mod unix_file_clip {
         clip: ClipboardFile,
         conn_id: i32,
     ) -> Vec<Message> {
-        log::debug!("got clipfile from client peer");
+        if !matches!(
+            clip,
+            ClipboardFile::StreamBlock { .. } | ClipboardFile::StreamAck { .. }
+        ) {
+            log::debug!("got clipfile from client peer");
+        }
         match clip {
             ClipboardFile::MonitorReady => {
                 log::debug!("client is ready for clipboard");
@@ -598,8 +597,7 @@ pub mod unix_file_clip {
                 list_index,
                 offset,
                 clip_data_id,
-                initial_credits,
-                block_size,
+                max_in_flight,
             } => {
                 clipboard::stream_tx::global().start_stream(
                     conn_id,
@@ -608,19 +606,17 @@ pub mod unix_file_clip {
                         list_index,
                         offset,
                         clip_data_id,
-                        initial_credits,
-                        block_size,
+                        max_in_flight,
                     },
                     serv_files::resolver(),
                     move |out| clipboard::send_data(conn_id, out),
                 );
             }
-            ClipboardFile::StreamCredit {
+            ClipboardFile::StreamAck {
                 stream_id,
-                add_bytes,
-                block_size,
+                consumed_bytes,
             } => {
-                clipboard::stream_tx::global().on_credit(conn_id, stream_id, add_bytes, block_size);
+                clipboard::stream_tx::global().on_ack(conn_id, stream_id, consumed_bytes);
             }
             ClipboardFile::StreamCancel { stream_id } => {
                 clipboard::stream_tx::global().on_cancel(conn_id, stream_id);
@@ -738,14 +734,12 @@ mod tests {
             list_index: 0,
             offset: 0,
             clip_data_id: 0,
-            initial_credits: 1024,
-            block_size: 1024,
+            max_in_flight: 1024,
         }));
 
-        assert!(is_request(ClipboardFile::StreamCredit {
+        assert!(is_request(ClipboardFile::StreamAck {
             stream_id: 1,
-            add_bytes: 1024,
-            block_size: 1024,
+            consumed_bytes: 1024,
         }));
 
         // Messages that carry the peer's own clipboard files must stay allowed.
@@ -813,13 +807,11 @@ mod tests {
                 list_index: 2,
                 offset: 4096,
                 clip_data_id: 77,
-                initial_credits: 1024 * 1024,
-                block_size: 128 * 1024,
+                max_in_flight: 8 * 1024 * 1024,
             },
-            ClipboardFile::StreamCredit {
+            ClipboardFile::StreamAck {
                 stream_id: 1,
-                add_bytes: 256 * 1024,
-                block_size: 256 * 1024,
+                consumed_bytes: 256 * 1024,
             },
             ClipboardFile::StreamCancel { stream_id: 1 },
             ClipboardFile::StreamBlock {

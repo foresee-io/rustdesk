@@ -649,7 +649,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     if !matches!(
                                         _clip,
                                         clipboard::ClipboardFile::StreamBlock { .. }
-                                            | clipboard::ClipboardFile::StreamCredit { .. }
+                                            | clipboard::ClipboardFile::StreamAck { .. }
                                     ) {
                                         log::debug!(
                                             "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
@@ -810,7 +810,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             if !matches!(
                                 _clip,
                                 clipboard::ClipboardFile::StreamBlock { .. }
-                                    | clipboard::ClipboardFile::StreamCredit { .. }
+                                    | clipboard::ClipboardFile::StreamAck { .. }
                             ) {
                                 log::debug!(
                                     "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}, file_transfer_enabled_peer: {}",

@@ -22,8 +22,6 @@ use thiserror::Error;
     all(target_os = "macos", feature = "unix-file-copy-paste")
 ))]
 pub mod context_send;
-#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-pub mod pipe_ctrl;
 pub mod platform;
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 pub mod stream_rx;
@@ -157,13 +155,11 @@ pub enum ClipboardFile {
         list_index: u32,
         offset: u64,
         clip_data_id: i32,
-        initial_credits: u32,
-        block_size: u32,
+        max_in_flight: u32,
     },
-    StreamCredit {
+    StreamAck {
         stream_id: u32,
-        add_bytes: u32,
-        block_size: u32,
+        consumed_bytes: u32,
     },
     StreamCancel {
         stream_id: u32,

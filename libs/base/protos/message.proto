@@ -530,7 +530,7 @@ message CliprdrFormat {
 
 message CliprdrServerFormatList {
   repeated CliprdrFormat formats = 2;
-  // The sender can serve the copied files as a credit-driven push stream. Absent (old peers) means pull.
+  // The sender can serve the copied files as a push stream. Absent (old peers) means pull.
   bool push_stream = 3;
 }
 
@@ -589,14 +589,12 @@ message CliprdrStreamStart {
   uint32 list_index = 2;
   uint64 offset = 3;
   int32 clip_data_id = 4;
-  uint32 initial_credits = 5;
-  uint32 block_size = 6;
+  uint32 max_in_flight = 5;
 }
 
-message CliprdrStreamCredit {
+message CliprdrStreamAck {
   uint32 stream_id = 1;
-  uint32 add_bytes = 2;
-  uint32 block_size = 3;
+  uint32 consumed_bytes = 2;
 }
 
 message CliprdrStreamCancel {
@@ -631,7 +629,7 @@ message Cliprdr {
     CliprdrTryEmpty try_empty = 8;
     CliprdrFiles files = 9;
     CliprdrStreamStart stream_start = 10;
-    CliprdrStreamCredit stream_credit = 11;
+    CliprdrStreamAck stream_ack = 11;
     CliprdrStreamCancel stream_cancel = 12;
     CliprdrStreamBlock stream_block = 13;
     CliprdrStreamDone stream_done = 14;
